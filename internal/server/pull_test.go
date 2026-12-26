@@ -31,6 +31,7 @@ type fakeOpenCodeServer struct {
 	hostname    string
 	version     string
 	infoStatus  int
+	listStatus  int
 	sessions    []fakeOpenCodeSession
 	exportCalls int
 }
@@ -79,6 +80,24 @@ func (f *fakeOpenCodeServer) setInfoStatus(status int) {
 	f.infoStatus = status
 }
 
+func (f *fakeOpenCodeServer) setListStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listStatus = status
+}
+
+func (f *fakeOpenCodeServer) removeSession(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.sessions {
+		if f.sessions[i].ID == id {
+			f.sessions = append(f.sessions[:i], f.sessions[i+1:]...)
+			return
+		}
+	}
+	f.t.Fatalf("removeSession: session %q not found", id)
+}
+
 func (f *fakeOpenCodeServer) exportCallCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -119,6 +138,15 @@ func (f *fakeOpenCodeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case r.URL.Path == "/api/session" && r.Method == http.MethodGet:
+		f.mu.Lock()
+		listStatus := f.listStatus
+		f.mu.Unlock()
+		if listStatus != 0 && listStatus != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(listStatus)
+			_, _ = io.WriteString(w, `{"error":"list boom"}`)
+			return
+		}
 		const pageSize = 50
 		cursor := r.URL.Query().Get("cursor")
 		start := 0

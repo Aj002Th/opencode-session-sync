@@ -474,6 +474,75 @@ func TestTornManifestTailRecovery(t *testing.T) {
 	})
 }
 
+func TestAppendDeletionAndMergeRecords(t *testing.T) {
+	repo := newTestRepo(t)
+	raw := validRaw("ses_1", "keep object")
+	rec := Record{SessionID: "ses_1", MachineID: "machine-a", Hostname: "host-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+	hash, _, err := repo.Ingest(rec, raw)
+	if err != nil {
+		t.Fatalf("Ingest() error = %v", err)
+	}
+
+	del, err := repo.AppendDeletion("machine-a", "ses_1", 5000)
+	if err != nil {
+		t.Fatalf("AppendDeletion() error = %v", err)
+	}
+	if del.Source != "delete" || del.MachineID != "machine-a" || del.SessionID != "ses_1" ||
+		del.Hash != "" || del.SessionUpdated != 5000 {
+		t.Errorf("deletion record = %+v", del)
+	}
+	merge, err := repo.AppendMerge("machine-a", "machine-b", 6000)
+	if err != nil {
+		t.Fatalf("AppendMerge() error = %v", err)
+	}
+	if merge.Source != "merge" || merge.FromMachineID != "machine-a" || merge.IntoMachineID != "machine-b" ||
+		merge.ExportedAt != 6000 || merge.Hash != "" {
+		t.Errorf("merge record = %+v", merge)
+	}
+	if _, err := repo.AppendDeletion("", "ses_1", 1); err == nil {
+		t.Error("AppendDeletion(empty machine) succeeded, want error")
+	}
+	if _, err := repo.AppendMerge("m", "m", 1); err == nil {
+		t.Error("AppendMerge(same machines) succeeded, want error")
+	}
+
+	records, err := repo.Records()
+	if err != nil {
+		t.Fatalf("Records() error = %v", err)
+	}
+	if len(records) != 3 || records[0].Hash != hash || records[1].Source != "delete" || records[2].Source != "merge" {
+		t.Fatalf("Records() = %+v", records)
+	}
+	if !repo.Has(hash) {
+		t.Error("object file removed by delete/merge record")
+	}
+	if err := repo.Verify(); err != nil {
+		t.Errorf("Verify() with delete/merge records error = %v", err)
+	}
+
+	// New record types still repair a torn tail before appending.
+	manifestPath := filepath.Join(repo.root, "manifest.jsonl")
+	f, err := os.OpenFile(manifestPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open manifest: %v", err)
+	}
+	if _, err := f.WriteString(`{"source":"delete","session_id":"torn`); err != nil {
+		f.Close()
+		t.Fatalf("append torn tail: %v", err)
+	}
+	f.Close()
+	if _, err := repo.AppendDeletion("machine-a", "ses_2", 7000); err != nil {
+		t.Fatalf("AppendDeletion after torn tail error = %v", err)
+	}
+	records, err = repo.Records()
+	if err != nil {
+		t.Fatalf("Records() after torn tail + deletion error = %v", err)
+	}
+	if len(records) != 4 || records[3].SessionID != "ses_2" || records[3].Source != "delete" {
+		t.Fatalf("Records() after torn tail + deletion = %+v", records)
+	}
+}
+
 func TestAppendFailureTruncatesManifest(t *testing.T) {
 	repo := newTestRepo(t)
 	rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}

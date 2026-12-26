@@ -1236,10 +1236,16 @@ func TestUIRootServed(t *testing.T) {
 		"opencode-sync", "api/v1/sessions", "api/v1/stats", "statsGroupBy",
 		"sessionKeyword", "sessionProject", "sessionFrom", "sessionTo",
 		"rename-machine-btn", "/rename", "data-tab=\"stats\"",
+		"loadMoreSessionsBtn", "加载更多 / Load more", "next_cursor", "sessionsCount",
+		"params.set('limit', '50')", "params.set('cursor'",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("GET / body does not contain %q", want)
 		}
+	}
+
+	if strings.Contains(html, "params.set('limit', '100')") {
+		t.Error("GET / body still uses the old fixed limit=100 session list")
 	}
 
 	// The API itself still requires authentication.

@@ -460,6 +460,125 @@ func (s *State) ArchiveMachine(ref string) error {
 	return nil
 }
 
+// MergeMachines folds a duplicate source machine into an active target machine:
+// tokens and pull-target bindings move to the target, observed pull/push sources
+// (and mode) are unioned, and the source row is kept archived at timestamp at.
+// Restore audit rows are intentionally left immutable for historical accuracy.
+func (s *State) MergeMachines(fromID, intoID string, at int64) error {
+	fromID = strings.TrimSpace(fromID)
+	intoID = strings.TrimSpace(intoID)
+	if fromID == "" || intoID == "" {
+		return fmt.Errorf("merge machine ids must not be empty")
+	}
+	if fromID == intoID {
+		return fmt.Errorf("cannot merge machine %q into itself", fromID)
+	}
+	from, err := s.GetMachine(fromID)
+	if err != nil {
+		return fmt.Errorf("merge source: %w", err)
+	}
+	into, err := s.GetMachine(intoID)
+	if err != nil {
+		return fmt.Errorf("merge target: %w", err)
+	}
+	if from.ArchivedAt != nil {
+		return fmt.Errorf("source machine %q is archived", from.DisplayName)
+	}
+	if into.ArchivedAt != nil {
+		return fmt.Errorf("target machine %q is archived", into.DisplayName)
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin machine merge transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`UPDATE agent_tokens SET machine_id = ? WHERE machine_id = ?`, intoID, fromID); err != nil {
+		return fmt.Errorf("move agent tokens: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE pull_targets SET machine_id = ? WHERE machine_id = ?`, intoID, fromID); err != nil {
+		return fmt.Errorf("move pull targets: %w", err)
+	}
+
+	sources := make(map[string]bool)
+	addMode := func(mode string) {
+		switch strings.TrimSpace(mode) {
+		case "pull":
+			sources["pull"] = true
+		case "push":
+			sources["push"] = true
+		case "both":
+			sources["pull"] = true
+			sources["push"] = true
+		}
+	}
+	addMode(from.Mode)
+	addMode(into.Mode)
+	rows, err := tx.Query(
+		`SELECT machine_id, source FROM machine_sources WHERE machine_id IN (?, ?)`,
+		fromID, intoID,
+	)
+	if err != nil {
+		return fmt.Errorf("query machine sources: %w", err)
+	}
+	for rows.Next() {
+		var machineID, source string
+		if err := rows.Scan(&machineID, &source); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan machine source: %w", err)
+		}
+		source = strings.TrimSpace(source)
+		if source == "pull" || source == "push" {
+			sources[source] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate machine sources: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close machine sources rows: %w", err)
+	}
+
+	if _, err := tx.Exec(`DELETE FROM machine_sources WHERE machine_id IN (?, ?)`, fromID, intoID); err != nil {
+		return fmt.Errorf("clear merged machine sources: %w", err)
+	}
+	for _, source := range []string{"pull", "push"} {
+		if !sources[source] {
+			continue
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO machine_sources(machine_id, source) VALUES (?, ?)`,
+			intoID, source,
+		); err != nil {
+			return fmt.Errorf("record merged machine source %q: %w", source, err)
+		}
+	}
+	mode := normalizeMode(into.Mode)
+	switch {
+	case sources["pull"] && sources["push"]:
+		mode = "both"
+	case sources["pull"]:
+		mode = "pull"
+	case sources["push"]:
+		mode = "push"
+	}
+	if _, err := tx.Exec(`UPDATE machines SET mode = ? WHERE machine_id = ?`, mode, intoID); err != nil {
+		return fmt.Errorf("update merged machine mode: %w", err)
+	}
+	if _, err := tx.Exec(
+		`UPDATE machines SET archived_at = ? WHERE machine_id = ? AND archived_at IS NULL`,
+		at, fromID,
+	); err != nil {
+		return fmt.Errorf("archive merged source machine: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit machine merge transaction: %w", err)
+	}
+	return nil
+}
+
 // PullTargetMachine returns the machine bound to a configured pull target
 // name. Bindings are stable across display-name renames and server restarts.
 func (s *State) PullTargetMachine(targetName string) (Machine, error) {

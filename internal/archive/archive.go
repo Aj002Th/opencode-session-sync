@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/Aj002Th/opencode-session-sync/internal/transfer"
@@ -27,6 +28,8 @@ type Record struct {
 	ExportedAt     int64  `json:"exported_at"`
 	Source         string `json:"source"`
 	AgentVersion   string `json:"agent_version"`
+	FromMachineID  string `json:"from_machine_id,omitempty"`
+	IntoMachineID  string `json:"into_machine_id,omitempty"`
 }
 
 // Repo is an archive repository rooted at a data directory.
@@ -122,20 +125,30 @@ func (r *Repo) Ingest(rec Record, raw []byte) (hash string, duplicate bool, err 
 	}
 
 	rec.Hash = hash
+	if err := r.appendRecordLocked(rec); err != nil {
+		return "", false, err
+	}
+	return hash, false, nil
+}
+
+// appendRecordLocked appends one fsynced JSON line to the manifest, rolling
+// back the partial write on failure. The caller must hold the manifest lock
+// and must have read/validated the manifest first so a torn tail is repaired.
+func (r *Repo) appendRecordLocked(rec Record) error {
 	line, err := json.Marshal(rec)
 	if err != nil {
-		return "", false, fmt.Errorf("marshal manifest record: %w", err)
+		return fmt.Errorf("marshal manifest record: %w", err)
 	}
 	line = append(line, '\n')
 
 	f, err := os.OpenFile(r.manifestPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		return "", false, fmt.Errorf("open manifest for append: %w", err)
+		return fmt.Errorf("open manifest for append: %w", err)
 	}
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return "", false, fmt.Errorf("stat manifest before append: %w", err)
+		return fmt.Errorf("stat manifest before append: %w", err)
 	}
 	priorSize := info.Size()
 	rollback := func() {
@@ -145,17 +158,74 @@ func (r *Repo) Ingest(rec Record, raw []byte) (hash string, duplicate bool, err 
 	if _, err := manifestWriteLine(f, line); err != nil {
 		rollback()
 		f.Close()
-		return "", false, fmt.Errorf("append manifest: %w", err)
+		return fmt.Errorf("append manifest: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		rollback()
 		f.Close()
-		return "", false, fmt.Errorf("sync manifest: %w", err)
+		return fmt.Errorf("sync manifest: %w", err)
 	}
 	if err := f.Close(); err != nil {
-		return "", false, fmt.Errorf("close manifest: %w", err)
+		return fmt.Errorf("close manifest: %w", err)
 	}
-	return hash, false, nil
+	return nil
+}
+
+// AppendDeletion appends a tombstone record for a session that disappeared from
+// its source OpenCode. No object is written; archived objects remain untouched.
+func (r *Repo) AppendDeletion(machineID, sessionID string, at int64) (Record, error) {
+	if strings.TrimSpace(machineID) == "" {
+		return Record{}, fmt.Errorf("deletion machine_id must not be empty")
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return Record{}, fmt.Errorf("deletion session_id must not be empty")
+	}
+	rec := Record{
+		MachineID:      machineID,
+		SessionID:      sessionID,
+		SessionUpdated: at,
+		ExportedAt:     at,
+		Source:         "delete",
+	}
+	mu := lockFor(r.manifestPath())
+	mu.Lock()
+	defer mu.Unlock()
+	if _, err := r.readRecords(); err != nil {
+		return Record{}, err
+	}
+	if err := r.appendRecordLocked(rec); err != nil {
+		return Record{}, err
+	}
+	return rec, nil
+}
+
+// AppendMerge appends a machine-merge record. No object is written; the index
+// applies the merge on replay.
+func (r *Repo) AppendMerge(fromMachineID, intoMachineID string, at int64) (Record, error) {
+	fromMachineID = strings.TrimSpace(fromMachineID)
+	intoMachineID = strings.TrimSpace(intoMachineID)
+	if fromMachineID == "" || intoMachineID == "" {
+		return Record{}, fmt.Errorf("merge from_machine_id and into_machine_id must not be empty")
+	}
+	if fromMachineID == intoMachineID {
+		return Record{}, fmt.Errorf("merge source and target machines must differ")
+	}
+	rec := Record{
+		FromMachineID: fromMachineID,
+		IntoMachineID: intoMachineID,
+		ExportedAt:    at,
+		Source:        "merge",
+	}
+	mu := lockFor(r.manifestPath())
+	mu.Lock()
+	defer mu.Unlock()
+	if _, err := r.readRecords(); err != nil {
+		return Record{}, err
+	}
+	if err := r.appendRecordLocked(rec); err != nil {
+		return Record{}, err
+	}
+	return rec, nil
 }
 
 // manifestWriteLine is a seam for tests to inject append failures. Production
@@ -343,6 +413,9 @@ func (r *Repo) Verify() error {
 	}
 	checked := make(map[string]bool)
 	for i, rec := range records {
+		if rec.Source == "delete" || rec.Source == "merge" {
+			continue
+		}
 		if !validHash(rec.Hash) {
 			return fmt.Errorf("manifest line %d: invalid object hash %q", i+1, rec.Hash)
 		}

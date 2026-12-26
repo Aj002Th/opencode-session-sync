@@ -110,3 +110,10 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_tool_name
 	ON tool_calls(tool_name);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_session
 	ON tool_calls(machine_id, session_id);
+
+CREATE TABLE IF NOT EXISTS deletions (
+	machine_id TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	deleted_at INTEGER NOT NULL,
+	PRIMARY KEY (machine_id, session_id)
+);

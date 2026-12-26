@@ -144,6 +144,13 @@ func (ix *Index) Apply(rec archive.Record, raw []byte) error {
 	); err != nil {
 		return fmt.Errorf("insert session version: %w", err)
 	}
+	// A later ingest restores a previously deleted session.
+	if _, err := tx.Exec(
+		`DELETE FROM deletions WHERE machine_id = ? AND session_id = ?`,
+		rec.MachineID, rec.SessionID,
+	); err != nil {
+		return fmt.Errorf("clear session deletion: %w", err)
+	}
 
 	shouldReplace := true
 	var storedUpdated sql.NullInt64
@@ -290,6 +297,257 @@ func replaceSession(
 	return nil
 }
 
+// ApplyDeletion removes the live index rows for one session and records a
+// tombstone so deleted sessions no longer appear in reads/search/stats.
+// Archived objects and session_versions history are intentionally retained.
+func (ix *Index) ApplyDeletion(rec archive.Record) error {
+	machineID := strings.TrimSpace(rec.MachineID)
+	sessionID := strings.TrimSpace(rec.SessionID)
+	if machineID == "" || sessionID == "" {
+		return fmt.Errorf("deletion requires machine_id and session_id")
+	}
+	tx, err := ix.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin deletion transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(
+		`INSERT INTO messages_fts(messages_fts, rowid, text)
+		 SELECT 'delete', rowid, text FROM messages WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	); err != nil {
+		return fmt.Errorf("delete fts rows for deleted session: %w", err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM messages WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	); err != nil {
+		return fmt.Errorf("delete messages for deleted session: %w", err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM tool_calls WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	); err != nil {
+		return fmt.Errorf("delete tool calls for deleted session: %w", err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM sessions WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	); err != nil {
+		return fmt.Errorf("delete session row: %w", err)
+	}
+	deletedAt := rec.SessionUpdated
+	if deletedAt == 0 {
+		deletedAt = rec.ExportedAt
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO deletions(machine_id, session_id, deleted_at)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT(machine_id, session_id) DO UPDATE SET
+			deleted_at = CASE WHEN excluded.deleted_at > deletions.deleted_at
+			                  THEN excluded.deleted_at ELSE deletions.deleted_at END`,
+		machineID, sessionID, deletedAt,
+	); err != nil {
+		return fmt.Errorf("record deletion tombstone: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit deletion transaction: %w", err)
+	}
+	return nil
+}
+
+// ApplyManifestRecord dispatches a manifest record to the appropriate index
+// operation. For delete and merge records raw is ignored and may be nil.
+func (ix *Index) ApplyManifestRecord(rec archive.Record, raw []byte) error {
+	switch rec.Source {
+	case "delete":
+		return ix.ApplyDeletion(rec)
+	case "merge":
+		return ix.ApplyMerge(rec.FromMachineID, rec.IntoMachineID)
+	default:
+		return ix.Apply(rec, raw)
+	}
+}
+
+func deleteLiveSession(tx *sql.Tx, machineID, sessionID string) error {
+	if _, err := tx.Exec(
+		`INSERT INTO messages_fts(messages_fts, rowid, text)
+		 SELECT 'delete', rowid, text FROM messages WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	); err != nil {
+		return fmt.Errorf("delete fts rows for %s/%s: %w", machineID, sessionID, err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM messages WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	); err != nil {
+		return fmt.Errorf("delete messages for %s/%s: %w", machineID, sessionID, err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM tool_calls WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	); err != nil {
+		return fmt.Errorf("delete tool calls for %s/%s: %w", machineID, sessionID, err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM sessions WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	); err != nil {
+		return fmt.Errorf("delete session %s/%s: %w", machineID, sessionID, err)
+	}
+	return nil
+}
+
+// ApplyMerge moves all live data and version history from fromMachineID into
+// intoMachineID. Duplicate sessions keep the newer time_updated (target wins
+// ties); FTS rows for moved messages are rebuilt so search stays consistent.
+func (ix *Index) ApplyMerge(fromMachineID, intoMachineID string) error {
+	fromID := strings.TrimSpace(fromMachineID)
+	intoID := strings.TrimSpace(intoMachineID)
+	if fromID == "" || intoID == "" {
+		return fmt.Errorf("merge requires from_machine_id and into_machine_id")
+	}
+	if fromID == intoID {
+		return fmt.Errorf("cannot merge machine %q into itself", fromID)
+	}
+	tx, err := ix.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin merge transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	// Collect source sessions and resolve duplicate-session winners before
+	// moving any rows.
+	rows, err := tx.Query(
+		`SELECT session_id, COALESCE(time_updated, 0) FROM sessions WHERE machine_id = ?`,
+		fromID,
+	)
+	if err != nil {
+		return fmt.Errorf("query source sessions: %w", err)
+	}
+	type mergeSession struct {
+		id      string
+		updated int64
+	}
+	var sourceSessions []mergeSession
+	for rows.Next() {
+		var s mergeSession
+		if err := rows.Scan(&s.id, &s.updated); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan source session: %w", err)
+		}
+		sourceSessions = append(sourceSessions, s)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate source sessions: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close source session rows: %w", err)
+	}
+
+	for _, src := range sourceSessions {
+		var targetUpdated sql.NullInt64
+		err := tx.QueryRow(
+			`SELECT time_updated FROM sessions WHERE machine_id = ? AND session_id = ?`,
+			intoID, src.id,
+		).Scan(&targetUpdated)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("lookup duplicate session %s: %w", src.id, err)
+		}
+		if targetUpdated.Valid && src.updated > targetUpdated.Int64 {
+			// Source is strictly newer: drop the target's live rows so the
+			// source rows can move into the target machine.
+			if err := deleteLiveSession(tx, intoID, src.id); err != nil {
+				return err
+			}
+		} else {
+			// Target wins on newer-or-equal timestamp: drop the source's live rows.
+			if err := deleteLiveSession(tx, fromID, src.id); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := tx.Exec(`UPDATE sessions SET machine_id = ? WHERE machine_id = ?`, intoID, fromID); err != nil {
+		return fmt.Errorf("move sessions: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE tool_calls SET machine_id = ? WHERE machine_id = ?`, intoID, fromID); err != nil {
+		return fmt.Errorf("move tool calls: %w", err)
+	}
+
+	// Rebuild FTS rows for all remaining source messages around the machine_id
+	// update (rowids and text stay identical; explicit delete+reinsert keeps the
+	// external-content FTS index consistent even across large moves).
+	if _, err := tx.Exec(`CREATE TEMP TABLE IF NOT EXISTS opencode_sync_merge_rows (rowid INTEGER PRIMARY KEY)`); err != nil {
+		return fmt.Errorf("create merge temp table: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM opencode_sync_merge_rows`); err != nil {
+		return fmt.Errorf("clear merge temp table: %w", err)
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO opencode_sync_merge_rows(rowid) SELECT rowid FROM messages WHERE machine_id = ?`,
+		fromID,
+	); err != nil {
+		return fmt.Errorf("collect moved message rowids: %w", err)
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO messages_fts(messages_fts, rowid, text)
+		 SELECT 'delete', m.rowid, m.text FROM messages m
+		 JOIN opencode_sync_merge_rows r ON r.rowid = m.rowid`,
+	); err != nil {
+		return fmt.Errorf("remove moved fts rows: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE messages SET machine_id = ? WHERE machine_id = ?`, intoID, fromID); err != nil {
+		return fmt.Errorf("move messages: %w", err)
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO messages_fts(rowid, text)
+		 SELECT m.rowid, m.text FROM messages m
+		 JOIN opencode_sync_merge_rows r ON r.rowid = m.rowid`,
+	); err != nil {
+		return fmt.Errorf("reinsert moved fts rows: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM opencode_sync_merge_rows`); err != nil {
+		return fmt.Errorf("cleanup merge temp table: %w", err)
+	}
+
+	// Version history moves too; duplicate (machine_id, hash) rows collapse to
+	// the target's existing row.
+	if _, err := tx.Exec(
+		`DELETE FROM session_versions
+		  WHERE machine_id = ? AND hash IN (SELECT hash FROM session_versions WHERE machine_id = ?)`,
+		fromID, intoID,
+	); err != nil {
+		return fmt.Errorf("dedupe moved session versions: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE session_versions SET machine_id = ? WHERE machine_id = ?`, intoID, fromID); err != nil {
+		return fmt.Errorf("move session versions: %w", err)
+	}
+
+	// Source tombstones no longer belong to any live machine; clear stale target
+	// tombstones for sessions that are now live after the merge.
+	if _, err := tx.Exec(`DELETE FROM deletions WHERE machine_id = ?`, fromID); err != nil {
+		return fmt.Errorf("clear source deletion tombstones: %w", err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM deletions
+		  WHERE machine_id = ? AND session_id IN (SELECT session_id FROM sessions WHERE machine_id = ?)`,
+		intoID, intoID,
+	); err != nil {
+		return fmt.Errorf("clear stale target deletion tombstones: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit merge transaction: %w", err)
+	}
+	return nil
+}
+
 // Latest returns the stored time_updated and latest_hash for a session.
 func (ix *Index) Latest(machineID, sessionID string) (sessionUpdated int64, hash string, ok bool, err error) {
 	var updated sql.NullInt64
@@ -335,6 +593,46 @@ func (ix *Index) SessionUpdates(machineID string) ([]SessionUpdate, error) {
 		return nil, fmt.Errorf("iterate session updates: %w", err)
 	}
 	return updates, nil
+}
+
+// CountSessions returns the number of live indexed sessions, optionally
+// restricted to machineID when non-empty.
+func (ix *Index) CountSessions(machineID string) (int, error) {
+	query := `SELECT COUNT(*) FROM sessions`
+	var args []any
+	if strings.TrimSpace(machineID) != "" {
+		query += ` WHERE machine_id = ?`
+		args = append(args, machineID)
+	}
+	var count int
+	if err := ix.db.QueryRow(query, args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count sessions: %w", err)
+	}
+	return count, nil
+}
+
+// SessionIDs returns the live session IDs for machineID ordered by session_id.
+func (ix *Index) SessionIDs(machineID string) ([]string, error) {
+	rows, err := ix.db.Query(
+		`SELECT session_id FROM sessions WHERE machine_id = ? ORDER BY session_id`,
+		machineID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query session ids: %w", err)
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan session id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session ids: %w", err)
+	}
+	return ids, nil
 }
 
 // SessionRawMeta returns the latest_hash for raw fetch.
@@ -747,6 +1045,7 @@ func (ix *Index) Reset() error {
 		`DELETE FROM messages`,
 		`DELETE FROM tool_calls`,
 		`DELETE FROM sessions`,
+		`DELETE FROM deletions`,
 		`DELETE FROM session_versions`,
 		`DELETE FROM objects`,
 	} {

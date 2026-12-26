@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Aj002Th/opencode-session-sync/internal/archive"
@@ -19,9 +20,26 @@ import (
 	"github.com/Aj002Th/opencode-session-sync/internal/state"
 )
 
+// Version is the server/protocol release reported by diagnostics.
+const Version = "v0.0.1"
+
 // Server owns the archive, index, state, and HTTP routes.
 type Server struct {
-	cfg     Config
+	cfgMu    sync.RWMutex
+	cfg      Config
+	reloadMu sync.Mutex
+
+	// Pull target lifecycle. pullMu guards the generation fields below; pullOpMu
+	// serializes starting/stopping/reconciling pull generations so reloads and
+	// shutdown cannot leak goroutines or race each other.
+	pullMu         sync.Mutex
+	pullOpMu       sync.Mutex
+	pullActive     bool
+	pullRootCtx    context.Context
+	pullRootCancel context.CancelFunc
+	pullCancel     context.CancelFunc
+	pullWait       func()
+
 	repo    *archive.Repo
 	idx     *index.Index
 	st      *state.State
@@ -114,6 +132,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{$}", s.handleUI)
 	s.mux.HandleFunc("POST /api/v1/ingest", s.requireAgent(s.handleIngest))
+	s.mux.HandleFunc("POST /api/v1/deletions", s.requireAgent(s.handleDeletion))
 	s.mux.HandleFunc("GET /api/v1/machines", s.requireOps(s.handleMachines))
 	s.mux.HandleFunc("POST /api/v1/machines/{ref}/rename", s.requireOps(s.handleRenameMachine))
 	s.mux.HandleFunc("GET /api/v1/agent/state", s.requireAgent(s.handleAgentState))
@@ -126,18 +145,76 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/mcp", s.requireOps(s.mcpHandler().ServeHTTP))
 }
 
+// Config returns a copy of the server's current configuration.
+func (s *Server) Config() Config {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	cfg := s.cfg
+	cfg.PullTargets = append([]PullTarget(nil), s.cfg.PullTargets...)
+	return cfg
+}
+
+// ReloadFromFile reloads pull_targets from path while the server is running.
+// Immutable fields (addr, data_dir, api_token) must not change. New targets are
+// validated and bound in state before the old target goroutines are stopped.
+func (s *Server) ReloadFromFile(path string) error {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
+	newCfg, err := LoadConfig(path)
+	if err != nil {
+		return err
+	}
+	if err := validateConfig(newCfg); err != nil {
+		return err
+	}
+
+	s.cfgMu.RLock()
+	oldAddr, oldDataDir, oldToken := s.cfg.Addr, s.cfg.DataDir, s.cfg.APIToken
+	s.cfgMu.RUnlock()
+	if strings.TrimSpace(newCfg.Addr) != strings.TrimSpace(oldAddr) {
+		return fmt.Errorf("reload: addr is immutable (current %q, new %q)", oldAddr, newCfg.Addr)
+	}
+	if filepath.Clean(strings.TrimSpace(newCfg.DataDir)) != filepath.Clean(strings.TrimSpace(oldDataDir)) {
+		return fmt.Errorf("reload: data_dir is immutable (current %q, new %q)", oldDataDir, newCfg.DataDir)
+	}
+	if newCfg.APIToken != oldToken {
+		return fmt.Errorf("reload: api_token is immutable")
+	}
+
+	for _, target := range newCfg.PullTargets {
+		if _, err := s.st.BindPullTarget(target.Name, target.MachineID); err != nil {
+			return fmt.Errorf("reload: bind pull target %q: %w", target.Name, err)
+		}
+	}
+
+	s.cfgMu.Lock()
+	s.cfg.PullTargets = append([]PullTarget(nil), newCfg.PullTargets...)
+	s.cfgMu.Unlock()
+
+	s.reconcilePullers()
+	return nil
+}
+
 // Run listens on cfg.Addr, starts the pull schedulers, and serves until ctx
 // is canceled.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.cfg.Addr)
+	s.cfgMu.RLock()
+	addr := s.cfg.Addr
+	s.cfgMu.RUnlock()
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", s.cfg.Addr, err)
+		return fmt.Errorf("listen %s: %w", addr, err)
 	}
-	pullCtx, cancelPulls := context.WithCancel(ctx)
-	waitPulls := s.startPullers(pullCtx)
+	pullRootCtx, cancelRoot := context.WithCancel(ctx)
+	s.pullMu.Lock()
+	s.pullActive = true
+	s.pullRootCtx = pullRootCtx
+	s.pullRootCancel = cancelRoot
+	s.pullMu.Unlock()
+	s.reconcilePullers()
 	err = s.Serve(ctx, ln)
-	cancelPulls()
-	waitPulls()
+	s.stopPullers()
 	return err
 }
 
@@ -192,11 +269,14 @@ func bearerToken(r *http.Request) string {
 }
 
 func (s *Server) validOpsToken(token string) bool {
-	if token == "" || s.cfg.APIToken == "" {
+	s.cfgMu.RLock()
+	apiToken := s.cfg.APIToken
+	s.cfgMu.RUnlock()
+	if token == "" || apiToken == "" {
 		return false
 	}
 	got := sha256.Sum256([]byte(token))
-	want := sha256.Sum256([]byte(s.cfg.APIToken))
+	want := sha256.Sum256([]byte(apiToken))
 	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
 }
 

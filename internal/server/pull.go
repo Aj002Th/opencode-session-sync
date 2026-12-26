@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"sync"
 	"time"
 
@@ -59,6 +60,10 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 	if err != nil {
 		return fail(0, err)
 	}
+	sourceIDs := make(map[string]bool, len(sessions))
+	for _, sess := range sessions {
+		sourceIDs[sess.ID] = true
+	}
 
 	ingested := 0
 	for _, sess := range sessions {
@@ -102,14 +107,47 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 		}
 		ingested++
 	}
+
+	// Only after a complete paginated listing succeeds do absent live sessions
+	// count as deleted at the source. Deleted sessions leave the live index, so
+	// subsequent polls do not append duplicate tombstones.
+	liveIDs, err := s.idx.SessionIDs(machine.MachineID)
+	if err != nil {
+		return fail(ingested, err)
+	}
+	missing := make([]string, 0)
+	for _, id := range liveIDs {
+		if !sourceIDs[id] {
+			missing = append(missing, id)
+		}
+	}
+	sort.Strings(missing)
+	for _, id := range missing {
+		if err := s.ingestDeletion(machine.MachineID, id, time.Now().UnixMilli()); err != nil {
+			return fail(ingested, err)
+		}
+	}
 	return ingested, nil
 }
 
-// startPullers launches one goroutine per configured pull target. The returned
-// wait function blocks until all pull goroutines have stopped.
-func (s *Server) startPullers(ctx context.Context) (wait func()) {
+// ingestDeletion appends a manifest tombstone and applies it to the live
+// index. It is shared by pull deletion propagation and the agent endpoint.
+func (s *Server) ingestDeletion(machineID, sessionID string, at int64) error {
+	rec, err := s.repo.AppendDeletion(machineID, sessionID, at)
+	if err != nil {
+		return fmt.Errorf("append deletion: %w", err)
+	}
+	if err := s.idx.ApplyDeletion(rec); err != nil {
+		return fmt.Errorf("apply deletion: %w", err)
+	}
+	return nil
+}
+
+// startPullers launches one goroutine per pull target. The returned wait
+// function blocks until all pull goroutines have stopped.
+func (s *Server) startPullers(ctx context.Context, targets []PullTarget) (wait func()) {
 	var wg sync.WaitGroup
-	for _, target := range s.cfg.PullTargets {
+	for _, target := range targets {
 		target := target
 		wg.Add(1)
 		go func() {
@@ -118,6 +156,75 @@ func (s *Server) startPullers(ctx context.Context) (wait func()) {
 		}()
 	}
 	return wg.Wait
+}
+
+// reconcilePullers replaces the running pull generation with one built from the
+// current configuration. It is called at startup and on every reload.
+func (s *Server) reconcilePullers() {
+	s.pullOpMu.Lock()
+	defer s.pullOpMu.Unlock()
+
+	s.pullMu.Lock()
+	oldCancel, oldWait := s.pullCancel, s.pullWait
+	s.pullCancel, s.pullWait = nil, nil
+	s.pullMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldWait != nil {
+		oldWait()
+	}
+
+	s.pullMu.Lock()
+	if !s.pullActive || s.pullRootCtx == nil {
+		s.pullMu.Unlock()
+		return
+	}
+	root := s.pullRootCtx
+	s.pullMu.Unlock()
+
+	s.cfgMu.RLock()
+	targets := append([]PullTarget(nil), s.cfg.PullTargets...)
+	s.cfgMu.RUnlock()
+
+	genCtx, genCancel := context.WithCancel(root)
+	wait := s.startPullers(genCtx, targets)
+
+	s.pullMu.Lock()
+	if s.pullActive && s.pullRootCtx == root {
+		s.pullCancel = genCancel
+		s.pullWait = wait
+		s.pullMu.Unlock()
+		return
+	}
+	s.pullMu.Unlock()
+	genCancel()
+	wait()
+}
+
+// stopPullers cancels and waits for all pull goroutines.
+func (s *Server) stopPullers() {
+	s.pullOpMu.Lock()
+	defer s.pullOpMu.Unlock()
+
+	s.pullMu.Lock()
+	s.pullActive = false
+	cancel := s.pullCancel
+	wait := s.pullWait
+	rootCancel := s.pullRootCancel
+	s.pullCancel, s.pullWait = nil, nil
+	s.pullRootCtx, s.pullRootCancel = nil, nil
+	s.pullMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if wait != nil {
+		wait()
+	}
+	if rootCancel != nil {
+		rootCancel()
+	}
 }
 
 // runPuller calls PullOnce immediately and then on each interval tick until

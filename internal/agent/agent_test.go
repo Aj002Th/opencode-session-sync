@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -174,6 +175,8 @@ type fakeSync struct {
 	failOnCall    int // 0 means fail every call when failStatus is set
 	serverUpdates map[string]int64
 	stateStatus   int
+	deletions     []string
+	deleteStatus  int
 	server        *httptest.Server
 }
 
@@ -212,7 +215,55 @@ func (f *fakeSync) snapshot() []ingestCall {
 	return out
 }
 
+func (f *fakeSync) setDeleteStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteStatus = status
+}
+
+func (f *fakeSync) snapshotDeletions() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.deletions))
+	copy(out, f.deletions)
+	return out
+}
+
 func (f *fakeSync) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/v1/deletions" && r.Method == http.MethodPost {
+		if r.Header.Get("Authorization") != "Bearer secret-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"unauthorized"}`)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"read body"}`)
+			return
+		}
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil || req.SessionID == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"invalid deletion body"}`)
+			return
+		}
+		f.mu.Lock()
+		f.deletions = append(f.deletions, req.SessionID)
+		status := f.deleteStatus
+		f.mu.Unlock()
+		if status != 0 && status != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"error":"injected deletion failure"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"session_id":%q,"deleted":true}`, req.SessionID)
+		return
+	}
 	if r.URL.Path == "/api/v1/agent/state" && r.Method == http.MethodGet {
 		if r.Header.Get("Authorization") != "Bearer secret-token" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -601,6 +652,111 @@ func TestPushFailureKeepsEarlierSuccess(t *testing.T) {
 	}
 	if got := sessionIDFromData(t, calls[2].Data); got != "ses_2" {
 		t.Fatalf("retried session = %q, want ses_2", got)
+	}
+}
+
+func TestRunOncePropagatesLocalDeletion(t *testing.T) {
+	oc := newFakeOpenCode(t, nil)
+	oc.addSession(t, "ses_keep", 2000)
+	oc.addSession(t, "ses_new", 3000)
+	sync := newFakeSync(t)
+	cfg := testConfig(t, oc.server.URL, sync.server.URL)
+	if err := os.MkdirAll(filepath.Dir(cfg.StateFile), 0o755); err != nil {
+		t.Fatalf("mkdir state dir: %v", err)
+	}
+	if err := os.WriteFile(cfg.StateFile, []byte(`{"ses_gone":1000,"ses_keep":2000}`), 0o600); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	pushed, err := a.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if pushed != 1 {
+		t.Fatalf("RunOnce() pushed = %d, want 1 (new session still pushed)", pushed)
+	}
+	calls := sync.snapshot()
+	if len(calls) != 1 || sessionIDFromData(t, calls[0].Data) != "ses_new" {
+		t.Fatalf("ingest calls = %d, want only ses_new", len(calls))
+	}
+	deletions := sync.snapshotDeletions()
+	if len(deletions) != 1 || deletions[0] != "ses_gone" {
+		t.Fatalf("deletion calls = %v, want [ses_gone]", deletions)
+	}
+	state := readStateFile(t, cfg.StateFile)
+	if _, ok := state["ses_gone"]; ok {
+		t.Fatalf("state still contains deleted session: %v", state)
+	}
+	if state["ses_keep"] != 2000 || state["ses_new"] != 3000 {
+		t.Fatalf("state after deletion = %v, want ses_keep=2000 ses_new=3000", state)
+	}
+
+	// Second run has no missing local session, so no duplicate deletion call.
+	if _, err := a.RunOnce(context.Background()); err != nil {
+		t.Fatalf("second RunOnce() error = %v", err)
+	}
+	if got := sync.snapshotDeletions(); len(got) != 1 {
+		t.Fatalf("deletion calls after stable run = %v, want 1", got)
+	}
+}
+
+func TestRunOnceDeletionFailureRetriesAndKeepsState(t *testing.T) {
+	oc := newFakeOpenCode(t, nil)
+	oc.addSession(t, "ses_keep", 2000)
+	oc.addSession(t, "ses_new", 3000)
+	sync := newFakeSync(t)
+	sync.setDeleteStatus(http.StatusInternalServerError)
+	cfg := testConfig(t, oc.server.URL, sync.server.URL)
+	if err := os.MkdirAll(filepath.Dir(cfg.StateFile), 0o755); err != nil {
+		t.Fatalf("mkdir state dir: %v", err)
+	}
+	if err := os.WriteFile(cfg.StateFile, []byte(`{"ses_gone":1000,"ses_keep":2000}`), 0o600); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	pushed, err := a.RunOnce(context.Background())
+	if err == nil {
+		t.Fatal("RunOnce() error = nil, want deletion failure")
+	}
+	if pushed != 1 {
+		t.Fatalf("RunOnce() pushed = %d, want 1", pushed)
+	}
+	if !strings.Contains(err.Error(), "1 session deletion(s) failed") {
+		t.Fatalf("RunOnce() error = %q, want failure count", err.Error())
+	}
+	state := readStateFile(t, cfg.StateFile)
+	if state["ses_gone"] != 1000 {
+		t.Fatalf("failed deletion was removed from state: %v", state)
+	}
+	if state["ses_new"] != 3000 {
+		t.Fatalf("new session not saved: %v", state)
+	}
+	if got := sync.snapshotDeletions(); len(got) != 1 || got[0] != "ses_gone" {
+		t.Fatalf("deletion calls = %v, want [ses_gone]", got)
+	}
+
+	sync.setDeleteStatus(0)
+	pushed, err = a.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("retry RunOnce() error = %v", err)
+	}
+	if pushed != 0 {
+		t.Fatalf("retry RunOnce() pushed = %d, want 0", pushed)
+	}
+	if got := sync.snapshotDeletions(); len(got) != 2 || got[1] != "ses_gone" {
+		t.Fatalf("deletion retry calls = %v, want two ses_gone calls", got)
+	}
+	state = readStateFile(t, cfg.StateFile)
+	if _, ok := state["ses_gone"]; ok {
+		t.Fatalf("state still contains deleted session after retry: %v", state)
 	}
 }
 

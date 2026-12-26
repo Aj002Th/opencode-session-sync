@@ -176,13 +176,52 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"hash": hash, "duplicate": duplicate})
 }
 
+type deletionRequest struct {
+	SessionID string `json:"session_id"`
+	DeletedAt *int64 `json:"deleted_at,omitempty"`
+}
+
+func (s *Server) handleDeletion(w http.ResponseWriter, r *http.Request) {
+	machineID, _ := r.Context().Value(machineIDKey).(string)
+	if machineID == "" {
+		writeError(w, http.StatusUnauthorized, "missing agent identity")
+		return
+	}
+	var req deletionRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		writeError(w, http.StatusBadRequest, "session_id is required")
+		return
+	}
+	at := time.Now().UnixMilli()
+	if req.DeletedAt != nil {
+		if *req.DeletedAt < 0 {
+			writeError(w, http.StatusBadRequest, "deleted_at must not be negative")
+			return
+		}
+		if *req.DeletedAt > 0 {
+			at = *req.DeletedAt
+		}
+	}
+	if err := s.ingestDeletion(machineID, sessionID, at); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session_id": sessionID, "deleted": true})
+}
+
 func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
 	machines, err := s.st.ListMachines(false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": machines})
+	writeJSON(w, http.StatusOK, map[string]any{"data": machines, "version": Version})
 }
 
 type renameMachineRequest struct {

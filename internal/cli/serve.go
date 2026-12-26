@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -13,7 +14,7 @@ import (
 	"github.com/Aj002Th/opencode-session-sync/internal/server"
 )
 
-func newServerCmd() *cobra.Command {
+func newServerCmd(stderr io.Writer) *cobra.Command {
 	var configPath string
 	cmd := &cobra.Command{
 		Use:   "server",
@@ -36,7 +37,31 @@ func newServerCmd() *cobra.Command {
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return srv.Run(ctx)
+
+			hupCh := make(chan os.Signal, 1)
+			signal.Notify(hupCh, syscall.SIGHUP)
+			defer signal.Stop(hupCh)
+			reloadDone := make(chan struct{})
+			go func() {
+				defer close(reloadDone)
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-hupCh:
+						if err := srv.ReloadFromFile(configPath); err != nil {
+							fmt.Fprintf(stderr, "reload failed: %v\n", err)
+						} else {
+							fmt.Fprintln(stderr, "reload succeeded")
+						}
+					}
+				}
+			}()
+			runErr := srv.Run(ctx)
+			signal.Stop(hupCh)
+			stop()
+			<-reloadDone
+			return runErr
 		},
 	}
 	cmd.Flags().StringVar(&configPath, "config", "", "path to server.yaml (required)")

@@ -499,6 +499,67 @@ func TestServerIngestThenRepoRebuild(t *testing.T) {
 	}
 }
 
+func TestRepoRebuildReplaysDeletion(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := archive.Open(dir)
+	if err != nil {
+		t.Fatalf("archive.Open() error = %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("index.Open() error = %v", err)
+	}
+	raw := makeRawDoc(t, "ses_rm", "remove me", 2000, []map[string]any{
+		{"id": "msg_1", "type": "user", "text": "deleted body", "time": map[string]any{"created": 1900}},
+	})
+	rec := archive.Record{
+		SessionID: "ses_rm", MachineID: "m-del", Hostname: "host", ProjectID: "proj",
+		Directory: "/work/proj", SessionUpdated: 2000, ExportedAt: 5000, Source: "pull",
+	}
+	hash, _, err := repo.Ingest(rec, raw)
+	if err != nil {
+		t.Fatalf("repo.Ingest() error = %v", err)
+	}
+	rec.Hash = hash
+	if err := idx.Apply(rec, raw); err != nil {
+		t.Fatalf("idx.Apply() error = %v", err)
+	}
+	if _, err := repo.AppendDeletion("m-del", "ses_rm", 9000); err != nil {
+		t.Fatalf("repo.AppendDeletion() error = %v", err)
+	}
+	if err := idx.ApplyDeletion(archive.Record{MachineID: "m-del", SessionID: "ses_rm", SessionUpdated: 9000, Source: "delete"}); err != nil {
+		t.Fatalf("idx.ApplyDeletion() error = %v", err)
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatalf("idx.Close() error = %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		os.Remove(filepath.Join(dir, "index.db"+suffix))
+	}
+
+	code, out, errOut := runCLI(t, "--data-dir", dir, "repo", "rebuild")
+	if code != 0 {
+		t.Fatalf("repo rebuild exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(out, "replayed 2 records") {
+		t.Errorf("repo rebuild output = %q, want replayed 2 records", out)
+	}
+	idx2, err := index.Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("index.Open() after rebuild error = %v", err)
+	}
+	defer idx2.Close()
+	if sessions, err := idx2.ListSessions(index.SessionFilter{}); err != nil || len(sessions) != 0 {
+		t.Errorf("sessions after rebuild with deletion = %+v, %v; want none", sessions, err)
+	}
+	if _, _, ok, err := idx2.Latest("m-del", "ses_rm"); err != nil || ok {
+		t.Errorf("Latest after rebuild with deletion = (ok=%v, err=%v), want false", ok, err)
+	}
+	if !repo.Has(hash) {
+		t.Error("object should remain after deletion rebuild")
+	}
+}
+
 func TestSessionsListSearchShowAgainstFakeServer(t *testing.T) {
 	rawDoc := makeRawDoc(t, "ses_1", "修复登录", 1700000000000, []map[string]any{
 		{
@@ -681,6 +742,27 @@ func TestBuildServerAndAgentCommands(t *testing.T) {
 				t.Errorf("%s with missing config stderr = %q, want config error", name, errOut)
 			}
 		})
+	}
+}
+
+func TestMCPHelpAndRequiredFlags(t *testing.T) {
+	t.Setenv("OPENCODE_SYNC_SERVER", "")
+	t.Setenv("OPENCODE_SYNC_TOKEN", "")
+	code, out, errOut := runCLI(t, "mcp", "--help")
+	if code != 0 {
+		t.Fatalf("mcp --help exit = %d, stderr = %q", code, errOut)
+	}
+	for _, want := range []string{"mcp", "stdio", "--server", "--token"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("mcp --help output missing %q:\n%s", want, out)
+		}
+	}
+	code, _, errOut = runCLI(t, "mcp")
+	if code == 0 {
+		t.Fatal("mcp without server/token exit = 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "server URL is required") {
+		t.Errorf("mcp missing flags stderr = %q", errOut)
 	}
 }
 

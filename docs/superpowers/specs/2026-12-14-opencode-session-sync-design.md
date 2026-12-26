@@ -149,7 +149,7 @@ A 与 C 不在同一层：A 回答“谁在跑、数据怎么流动”，C 回�
 | `get_session` | session_id、来源 machine（同上解析） | 完整 export 文档 |
 | `session_stats` | 时间范围、分组维度 | token 与花费聚合（按机器/项目/模型） |
 
-可选：CLI 子命令 `mcp` 提供 stdio 桥（本机 MCP 客户端只支持 stdio 时用），转发到服务器 `/mcp`。是否进 v1 由实现计划按成本定，不阻塞主线。
+可选：CLI 子命令 `mcp` 提供 stdio 桥（本机 MCP 客户端只支持 stdio 时用），转发到服务器 `/mcp`。是否进 v1 由实现计划按成本定，不阻塞主线。（已在 v0.0.1 实现，见附录 C。）
 
 ## 6. 命令行形态（同一二进制）
 
@@ -246,7 +246,7 @@ opencode-sync doctor                            # 探活本机 OpenCode / 服务
 | agent token | 绑定一台机器，可吊销 | push 时服务器凭 token 解析出 `machine_id`，agent 自报的 hostname 不参与身份判定，只刷新显示名 |
 | pull 的 `target_id` | 配置里的人工稳定名 | pull 目标在服务器配置中登记一次、绑定一个 `machine_id`；地址变了只改配置里的 URL，不换身份 |
 
-登记方式（v1）：操作者在服务器上建机器时**必须给名**并生成 token（token 只存哈希，见 A.2 的 `agent_tokens`）：`server machines add --name "我的台式机"`、`server tokens create --machine "我的台式机"`。把 `machine_id + token + 服务器地址` 放进该机 agent 配置（agent 配置里另存一份 `display_name` 仅作本地提示，服务器记录为准）。pull 目标在 YAML 里写 `name: "Web 服务器"` 与 URL，target_id 即绑定到这个名字对应的 `machine_id`。agent 重装丢失配置即新建机器记录——v1 不做机器合并，界面提示同 hostname 的重复登记。
+登记方式（v1）：操作者在服务器上建机器时**必须给名**并生成 token（token 只存哈希，见 A.2 的 `agent_tokens`）：`server machines add --name "我的台式机"`、`server tokens create --machine "我的台式机"`。把 `machine_id + token + 服务器地址` 放进该机 agent 配置（agent 配置里另存一份 `display_name` 仅作本地提示，服务器记录为准）。pull 目标在 YAML 里写 `name: "Web 服务器"` 与 URL，target_id 即绑定到这个名字对应的 `machine_id`。agent 重装丢失配置即新建机器记录——初版不做机器合并，界面提示同 hostname 的重复登记（v0.0.1 后续已补 `machines merge`，见附录 C）。
 
 改名：`opencode-sync machines rename <machine> "新名字"` 或界面上直接改；改的是 `display_name` 一行，不动 `machine_id`，历史会话记录跟随新名显示（清单里的 `hostname_snapshot` 保留当时 hostname，不保留旧显示名，需要考据以 hostname 快照和 ingest 时间为准）。
 
@@ -547,3 +547,14 @@ CLI 输出目标返回的会话信息后，在台式机 OpenCode 里用同一个
 **第 5 步（故障时）：看哪台掉线、等它恢复**
 
 `opencode-sync machines` 显示 `consecutive_failures` 与 `last_error`。机器关机只是这段时间没有新推送，期间的会话在它本机的库里，开机后 agent 下一轮自动补齐（按 updated 比对，只补变化）。Web 服务器被 pull 失败同理，恢复后自动续拉。真丢了本机数据库（如笔记本硬盘损坏），未推送的最后一轮可能不在归档里——这是 push 间隔决定的风险窗，间隔调小即减小窗口。
+
+## 附录 C. Post-v0.0.1 additions（v0.0.1 后续补齐，原延后项）
+
+v0.0.1 发布前，以下原列为“未做/可选”的用户功能均已实现并纳入测试与 README；它们不改变第 3 节非目标与第 8 节薄安全模型。
+
+- **`doctor` 诊断**：新增 `opencode-sync doctor [--config server.yaml] [--service-json <path>]`（复用根 `--data-dir`/`--server`/`--token` 与环境变量）。非破坏性检查输出 `ok:`/`warn:`/`error:`：数据目录、manifest 可读性、`archive.Verify()` 对象哈希、`index.db` 可打开与 session 数、manifest 重放推断的 live session 数与索引一致性（缺 `index.db` 仅 warn 并提示 `repo rebuild`）、`state.db` 机器/token 数；给定 `--server`+`--token` 时 GET `/api/v1/machines` 报告版本/机器数（不可达 error）；本地 `service.json` 不存在仅 warn 跳过，存在则调 `/api/info` 报告 hostname/version。任一 error 级检查失败退出非零。`/api/v1/machines` 响应新增可选 `version` 字段。
+- **stdio MCP 桥**：新增 `opencode-sync mcp`，用同一 Ops Token/`/mcp` 以 Streamable HTTP 连接远端，列举远端工具并把名称/描述/输入输出 schema 原样注册到本地 stdio MCP server，转发参数与 `CallToolResult`（文本/非文本 content、`structuredContent`、`isError`）；stdout 仅 JSON-RPC，清理时关闭远端会话。仅支持 HTTP MCP 的客户端配置不变，仅支持 stdio 的客户端可改为 `command: "opencode-sync", args: ["mcp", ...]`。
+- **pull 目标热加载**：`Server.ReloadFromFile(path)` 受互斥保护地读取并校验 YAML，拒绝 `addr`/`data_dir`/`api_token` 变更，先绑定新 pull 目标，再在锁内替换并取消/等待旧 pull 生成、启动新生成；`server` CLI 捕获 SIGHUP 调用它并向 stderr 记录成功/失败。非法重载保持旧配置与旧目标继续运行，goroutine 不泄漏、与 HTTP 并发无数据竞争。
+- **已删除会话传播**：manifest 新增追加式 tombstone（`source:"delete"`、空 `hash`、`session_updated`=删除时间），`Repo.AppendDeletion` 单行 fsync，`Verify` 忽略删除记录；`index.ApplyDeletion` 删除该 `(machine_id, session_id)` 的 `sessions`/`messages`（先删 FTS 外部内容行）/`tool_calls` 并清 tombstone 状态，`Latest` 返回不存在，后续重新摄取恢复；归档 objects 与 `session_versions` 历史保留。pull 仅在完整分页列表成功后对比 live 会话并追加一次删除；agent 对“本地状态记录但当前本地列表缺失”的会话调用 `POST /api/v1/deletions`（agent token），成功才从状态移除并持久化，失败保留重试并返回失败数量；状态文件丢失时更早删除可能不传播。`repo rebuild` 按 manifest 顺序重放删除记录且不打开 state.db。
+- **Web UI 会话游标分页**：会话标签页按 `limit=50` 请求 `/api/v1/sessions`，保存响应 `next_cursor` 与加载状态；“加载更多 / Load more”按钮追加下一页并在无游标时禁用；机器/关键词/project/时间过滤变化重置列表与游标；显示已加载条数与空状态。搜索仍用固定分页上限。
+- **机器合并**：本地管理命令 `machines merge <source> <target>`（引用解析、拒绝相同/已归档/无效机器）先追加 fsync manifest 合并记录（`source:"merge"` + `from_machine_id`/`into_machine_id`/时间戳），再执行 `index.ApplyMerge`（按 `time_updated` 保留重复会话较新者、平局保留 target，迁移 sessions/messages/tool_calls/session_versions 并处理唯一约束与 FTS 重建，清空 source 行），最后执行 `state.MergeMachines`（agent token 与 pull_targets 绑定迁移、machine_sources/pull/push mode 并集、source 记 `archived_at` 且保留历史行与可复用名字、restores 审计保持不可变）。索引/状态阶段失败会明确报告；`repo rebuild` 重放合并记录可复现同一合并结果。

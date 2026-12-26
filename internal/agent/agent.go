@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -329,6 +330,10 @@ func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 	if err != nil {
 		return 0, fmt.Errorf("list sessions: %w", err)
 	}
+	current := make(map[string]bool, len(sessions))
+	for _, sess := range sessions {
+		current[sess.ID] = true
+	}
 
 	for _, sess := range sessions {
 		if updated, ok := a.state[sess.ID]; ok && sess.Time.Updated <= updated {
@@ -347,7 +352,65 @@ func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 			return pushed, fmt.Errorf("save state after session %s: %w", sess.ID, err)
 		}
 	}
+
+	// Sessions remembered in local state but absent from a successful complete
+	// local listing were deleted locally; propagate tombstones. Failed deletes
+	// keep their state entry so the next run retries.
+	missing := make([]string, 0)
+	for id := range a.state {
+		if !current[id] {
+			missing = append(missing, id)
+		}
+	}
+	sort.Strings(missing)
+	failedDeletes := 0
+	var firstDeleteErr error
+	for _, id := range missing {
+		if err := a.deleteSession(ctx, id); err != nil {
+			failedDeletes++
+			if firstDeleteErr == nil {
+				firstDeleteErr = fmt.Errorf("delete session %s: %w", id, err)
+			}
+			continue
+		}
+		delete(a.state, id)
+		if err := a.saveState(); err != nil {
+			return pushed, fmt.Errorf("save state after deleting session %s: %w", id, err)
+		}
+	}
+	if failedDeletes > 0 {
+		return pushed, fmt.Errorf("%d session deletion(s) failed: %w", failedDeletes, firstDeleteErr)
+	}
 	return pushed, nil
+}
+
+func (a *Agent) deleteSession(ctx context.Context, sessionID string) error {
+	endpoint := strings.TrimRight(a.cfg.ServerURL, "/") + "/api/v1/deletions"
+	body, err := json.Marshal(map[string]any{"session_id": sessionID})
+	if err != nil {
+		return fmt.Errorf("encode deletion request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("build deletion request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyLimit))
+		msg := strings.TrimSpace(string(snippet))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return fmt.Errorf("POST %s: HTTP %d: %s", endpoint, resp.StatusCode, msg)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	return nil
 }
 
 func (a *Agent) push(ctx context.Context, hostname string, raw json.RawMessage) error {

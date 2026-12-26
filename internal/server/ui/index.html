@@ -288,6 +288,7 @@
       <input id="sessionFrom" type="datetime-local" aria-label="起始时间">
       <label for="sessionTo" class="muted">到</label>
       <input id="sessionTo" type="datetime-local" aria-label="结束时间">
+      <span id="sessionsCount" class="muted">已加载 0 条</span>
       <span class="spacer"></span>
       <button type="button" id="refreshSessionsBtn" class="secondary">刷新</button>
     </div>
@@ -308,6 +309,10 @@
           </tbody>
         </table>
       </div>
+    </div>
+    <div class="toolbar" style="margin-top:12px;">
+      <span class="spacer"></span>
+      <button type="button" id="loadMoreSessionsBtn" class="secondary" disabled>加载更多 / Load more</button>
     </div>
   </section>
 
@@ -390,7 +395,13 @@
     activeTab: 'machines',
     detail: null,
     detailSeq: 0,
+    sessions: [],
+    sessionCursor: '',
+    sessionHasMore: false,
+    sessionsSeq: 0,
+    sessionsLoading: false,
   };
+  let sessionsReloadTimer = null;
 
   const $ = (id) => document.getElementById(id);
   const tokenInput = $('tokenInput');
@@ -596,9 +607,25 @@
     }
   }
 
-  async function loadSessions() {
+  function updateSessionsControls() {
+    const count = $('sessionsCount');
+    if (count) count.textContent = '已加载 ' + state.sessions.length + ' 条';
+    const btn = $('loadMoreSessionsBtn');
+    if (btn) btn.disabled = state.sessionsLoading || !state.sessionHasMore;
+  }
+
+  async function loadSessions(appendPage) {
+    const append = appendPage === true;
+    const seq = ++state.sessionsSeq;
     const tbody = $('sessionsBody');
-    tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
+    if (!append) {
+      state.sessions = [];
+      state.sessionCursor = '';
+      state.sessionHasMore = false;
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
+    }
+    state.sessionsLoading = true;
+    updateSessionsControls();
     const machine = $('machineFilter').value;
     const params = new URLSearchParams();
     if (machine) params.set('machine', machine);
@@ -616,20 +643,57 @@
       const ms = new Date(toVal).getTime();
       if (!isNaN(ms) && ms >= 0) params.set('to', String(ms));
     }
-    params.set('limit', '100');
+    params.set('limit', '50');
+    params.set('cursor', append ? state.sessionCursor : '');
     try {
       const resp = await apiFetch('/api/v1/sessions?' + params.toString());
       const payload = await resp.json();
+      if (seq !== state.sessionsSeq) return;
+      const page = Array.isArray(payload.data) ? payload.data : [];
+      state.sessions = append ? state.sessions.concat(page) : page;
+      state.sessionCursor = typeof payload.next_cursor === 'string' ? payload.next_cursor : '';
+      state.sessionHasMore = !!state.sessionCursor;
+      state.sessionsLoading = false;
       hideError();
-      renderSessions(Array.isArray(payload.data) ? payload.data : []);
+      renderSessions(state.sessions);
+      updateSessionsControls();
     } catch (err) {
+      if (seq !== state.sessionsSeq) return;
+      state.sessionsLoading = false;
       if (err && err.status === 401) {
+        state.sessions = [];
+        state.sessionCursor = '';
+        state.sessionHasMore = false;
         tbody.innerHTML = '<tr><td colspan="5" class="empty">需要有效的 Ops Token。</td></tr>';
-      } else {
+        updateSessionsControls();
+      } else if (!append) {
+        state.sessions = [];
+        state.sessionCursor = '';
+        state.sessionHasMore = false;
         tbody.innerHTML = '<tr><td colspan="5" class="empty">加载会话失败。</td></tr>';
+        updateSessionsControls();
         showError('加载会话失败：' + (err && err.message ? err.message : String(err)));
+      } else {
+        updateSessionsControls();
+        showError('加载更多会话失败：' + (err && err.message ? err.message : String(err)));
       }
     }
+  }
+
+  function scheduleSessionsReload() {
+    if (sessionsReloadTimer !== null) clearTimeout(sessionsReloadTimer);
+    sessionsReloadTimer = setTimeout(function () {
+      sessionsReloadTimer = null;
+      loadSessions();
+    }, 250);
+  }
+
+  function reloadSessionsImmediately() {
+    if (sessionsReloadTimer !== null) {
+      clearTimeout(sessionsReloadTimer);
+      sessionsReloadTimer = null;
+    }
+    loadSessions();
   }
 
   function flattenMessage(message) {
@@ -945,15 +1009,18 @@
     if (next === null) return;
     renameMachine(id, next);
   });
-  $('refreshSessionsBtn').addEventListener('click', loadSessions);
-  $('machineFilter').addEventListener('change', loadSessions);
-  $('sessionFrom').addEventListener('change', loadSessions);
-  $('sessionTo').addEventListener('change', loadSessions);
+  $('refreshSessionsBtn').addEventListener('click', reloadSessionsImmediately);
+  $('loadMoreSessionsBtn').addEventListener('click', function () { loadSessions(true); });
+  $('machineFilter').addEventListener('change', reloadSessionsImmediately);
+  $('sessionFrom').addEventListener('change', reloadSessionsImmediately);
+  $('sessionTo').addEventListener('change', reloadSessionsImmediately);
+  $('sessionKeyword').addEventListener('input', scheduleSessionsReload);
   $('sessionKeyword').addEventListener('keydown', function (event) {
-    if (event.key === 'Enter') { event.preventDefault(); loadSessions(); }
+    if (event.key === 'Enter') { event.preventDefault(); reloadSessionsImmediately(); }
   });
+  $('sessionProject').addEventListener('input', scheduleSessionsReload);
   $('sessionProject').addEventListener('keydown', function (event) {
-    if (event.key === 'Enter') { event.preventDefault(); loadSessions(); }
+    if (event.key === 'Enter') { event.preventDefault(); reloadSessionsImmediately(); }
   });
   $('refreshStatsBtn').addEventListener('click', loadStats);
   $('statsGroupBy').addEventListener('change', loadStats);

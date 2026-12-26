@@ -5,6 +5,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -96,6 +97,68 @@ func newMachinesCmd(opts *options, stdout io.Writer) *cobra.Command {
 		},
 	}
 
+	mergeCmd := &cobra.Command{
+		Use:   "merge <source> <target>",
+		Short: "Merge a duplicate source machine into an active target machine",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := openState(opts.dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			source, err := st.ResolveMachine(args[0])
+			if err != nil {
+				return err
+			}
+			target, err := st.ResolveMachine(args[1])
+			if err != nil {
+				return err
+			}
+			if source.MachineID == target.MachineID {
+				return fmt.Errorf("source and target resolve to the same machine %q", source.MachineID)
+			}
+			if source.ArchivedAt != nil {
+				return fmt.Errorf("source machine %q is archived", source.DisplayName)
+			}
+			if target.ArchivedAt != nil {
+				return fmt.Errorf("target machine %q is archived", target.DisplayName)
+			}
+
+			repo, err := archive.Open(opts.dataDir)
+			if err != nil {
+				return fmt.Errorf("open archive: %w", err)
+			}
+			idx, err := index.Open(filepath.Join(opts.dataDir, "index.db"))
+			if err != nil {
+				return fmt.Errorf("open index: %w", err)
+			}
+			defer idx.Close()
+
+			mergedSessions, err := idx.CountSessions(source.MachineID)
+			if err != nil {
+				return fmt.Errorf("count source sessions: %w", err)
+			}
+			at := time.Now().UnixMilli()
+			if _, err := repo.AppendMerge(source.MachineID, target.MachineID, at); err != nil {
+				return fmt.Errorf("append merge record: %w", err)
+			}
+			if err := idx.ApplyMerge(source.MachineID, target.MachineID); err != nil {
+				return fmt.Errorf("merge manifest record was appended, but index merge failed (run `opencode-sync --data-dir %s repo rebuild`): %w", opts.dataDir, err)
+			}
+			if err := st.MergeMachines(source.MachineID, target.MachineID, at); err != nil {
+				return fmt.Errorf("manifest and index merge succeeded, but state merge failed (inspect state for machine %s/%s and archive source manually if needed): %w", source.MachineID, target.MachineID, err)
+			}
+			targetSessions, err := idx.CountSessions(target.MachineID)
+			if err != nil {
+				return fmt.Errorf("count target sessions: %w", err)
+			}
+			fmt.Fprintf(stdout, "source_machine_id: %s\ntarget_machine_id: %s\nmerged_sessions: %d\ntarget_sessions: %d\n",
+				source.MachineID, target.MachineID, mergedSessions, targetSessions)
+			return nil
+		},
+	}
+
 	var listAll bool
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -134,7 +197,7 @@ func newMachinesCmd(opts *options, stdout io.Writer) *cobra.Command {
 	listCmd.Flags().BoolVar(&listAll, "all", false, "include archived machines")
 	machinesCmd.RunE = listCmd.RunE
 
-	machinesCmd.AddCommand(addCmd, renameCmd, archiveCmd, listCmd)
+	machinesCmd.AddCommand(addCmd, renameCmd, archiveCmd, mergeCmd, listCmd)
 	return machinesCmd
 }
 
@@ -310,12 +373,23 @@ func rebuildIndex(repo *archive.Repo, idx *index.Index) (int, error) {
 	}
 	replayed := 0
 	for _, rec := range records {
-		raw, err := repo.Get(rec.Hash)
-		if err != nil {
-			return replayed, fmt.Errorf("load archive object %s: %w", rec.Hash, err)
-		}
-		if err := idx.Apply(rec, raw); err != nil {
-			return replayed, fmt.Errorf("apply archive record %s: %w", rec.Hash, err)
+		switch rec.Source {
+		case "delete":
+			if err := idx.ApplyDeletion(rec); err != nil {
+				return replayed, fmt.Errorf("apply deletion record for session %s: %w", rec.SessionID, err)
+			}
+		case "merge":
+			if err := idx.ApplyMerge(rec.FromMachineID, rec.IntoMachineID); err != nil {
+				return replayed, fmt.Errorf("apply merge record %s -> %s: %w", rec.FromMachineID, rec.IntoMachineID, err)
+			}
+		default:
+			raw, err := repo.Get(rec.Hash)
+			if err != nil {
+				return replayed, fmt.Errorf("load archive object %s: %w", rec.Hash, err)
+			}
+			if err := idx.Apply(rec, raw); err != nil {
+				return replayed, fmt.Errorf("apply archive record %s: %w", rec.Hash, err)
+			}
 		}
 		replayed++
 	}

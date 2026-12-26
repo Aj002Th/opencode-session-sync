@@ -751,6 +751,262 @@ func TestSessionUpdates(t *testing.T) {
 	}
 }
 
+func TestApplyDeletionAndReingest(t *testing.T) {
+	ix := openTestIndex(t)
+	o := docOptions{
+		SessionID: "ses_del", ProjectID: "p1", Title: "Delete Me", Updated: 2000,
+		Messages: []map[string]any{
+			userMsg("m1", "unique deletion search body", 1900),
+			assistantMsg("m2", 1950, toolPart("shell", "completed", map[string]any{"cmd": "ls"}, false)),
+		},
+	}
+	rec, raw := applyDoc(t, ix, "m1", o)
+
+	if hits, err := ix.SearchMessages("unique deletion search", SessionFilter{}); err != nil || len(hits) != 1 {
+		t.Fatalf("SearchMessages before deletion = %+v, %v; want 1 hit", hits, err)
+	}
+	if _, _, ok, err := ix.Latest("m1", "ses_del"); err != nil || !ok {
+		t.Fatalf("Latest before deletion = (ok=%v, err=%v), want true", ok, err)
+	}
+
+	deleteRec := archive.Record{MachineID: "m1", SessionID: "ses_del", SessionUpdated: 9000, Source: "delete"}
+	if err := ix.ApplyDeletion(deleteRec); err != nil {
+		t.Fatalf("ApplyDeletion() error = %v", err)
+	}
+	if _, _, ok, err := ix.Latest("m1", "ses_del"); err != nil || ok {
+		t.Errorf("Latest after deletion = (ok=%v, err=%v), want false", ok, err)
+	}
+	if sessions, err := ix.ListSessions(SessionFilter{}); err != nil || len(sessions) != 0 {
+		t.Errorf("ListSessions after deletion = %+v, %v; want none", sessions, err)
+	}
+	if hits, err := ix.SearchMessages("unique deletion search", SessionFilter{}); err != nil || len(hits) != 0 {
+		t.Errorf("SearchMessages after deletion = %+v, %v; want none", hits, err)
+	}
+	// Short-query LIKE path also sees no deleted rows.
+	if hits, err := ix.SearchMessages("ls", SessionFilter{}); err != nil || len(hits) != 0 {
+		t.Errorf("short SearchMessages after deletion = %+v, %v; want none", hits, err)
+	}
+	if stats, err := ix.Stats(0, 0, "machine"); err != nil || len(stats) != 0 {
+		t.Errorf("Stats after deletion = %+v, %v; want none", stats, err)
+	}
+	if got := countRows(t, ix, "sessions"); got != 0 {
+		t.Errorf("sessions rows after deletion = %d, want 0", got)
+	}
+	if got := countRows(t, ix, "messages"); got != 0 {
+		t.Errorf("messages rows after deletion = %d, want 0", got)
+	}
+	if got := countRows(t, ix, "tool_calls"); got != 0 {
+		t.Errorf("tool_calls rows after deletion = %d, want 0", got)
+	}
+	if got := countRows(t, ix, "session_versions"); got != 1 {
+		t.Errorf("session_versions rows after deletion = %d, want history retained", got)
+	}
+	if got := countRows(t, ix, "objects"); got != 1 {
+		t.Errorf("objects rows after deletion = %d, want retained", got)
+	}
+	if got := countRows(t, ix, "deletions"); got != 1 {
+		t.Errorf("deletions rows = %d, want 1", got)
+	}
+	// Repeated deletion is harmless.
+	if err := ix.ApplyDeletion(deleteRec); err != nil {
+		t.Fatalf("second ApplyDeletion() error = %v", err)
+	}
+
+	// Re-ingesting restores the live row and clears the tombstone.
+	if err := ix.Apply(rec, raw); err != nil {
+		t.Fatalf("Apply() after deletion error = %v", err)
+	}
+	if _, _, ok, err := ix.Latest("m1", "ses_del"); err != nil || !ok {
+		t.Errorf("Latest after re-ingest = (ok=%v, err=%v), want true", ok, err)
+	}
+	if sessions, err := ix.ListSessions(SessionFilter{}); err != nil || len(sessions) != 1 || sessions[0].SessionID != "ses_del" {
+		t.Errorf("ListSessions after re-ingest = %+v, %v; want ses_del", sessions, err)
+	}
+	if hits, err := ix.SearchMessages("unique deletion search", SessionFilter{}); err != nil || len(hits) != 1 {
+		t.Errorf("SearchMessages after re-ingest = %+v, %v; want 1 hit", hits, err)
+	}
+	if got := countRows(t, ix, "deletions"); got != 0 {
+		t.Errorf("deletions rows after re-ingest = %d, want 0", got)
+	}
+}
+
+func TestApplyManifestRecordDispatchesDeletion(t *testing.T) {
+	ix := openTestIndex(t)
+	applyDoc(t, ix, "m1", docOptions{SessionID: "ses_dispatch", ProjectID: "p", Title: "dispatch", Updated: 1000})
+	if err := ix.ApplyManifestRecord(archive.Record{MachineID: "m1", SessionID: "ses_dispatch", SessionUpdated: 2000, Source: "delete"}, nil); err != nil {
+		t.Fatalf("ApplyManifestRecord(delete) error = %v", err)
+	}
+	if _, _, ok, err := ix.Latest("m1", "ses_dispatch"); err != nil || ok {
+		t.Errorf("Latest after manifest delete = (ok=%v, err=%v), want false", ok, err)
+	}
+}
+
+func TestSessionIDsAndCountSessions(t *testing.T) {
+	ix := openTestIndex(t)
+	applyDoc(t, ix, "m1", docOptions{SessionID: "ses_b", ProjectID: "p", Title: "b", Updated: 2000})
+	applyDoc(t, ix, "m1", docOptions{SessionID: "ses_a", ProjectID: "p", Title: "a", Updated: 1000})
+	applyDoc(t, ix, "m2", docOptions{SessionID: "ses_c", ProjectID: "p", Title: "c", Updated: 3000})
+	ids, err := ix.SessionIDs("m1")
+	if err != nil {
+		t.Fatalf("SessionIDs() error = %v", err)
+	}
+	if len(ids) != 2 || ids[0] != "ses_a" || ids[1] != "ses_b" {
+		t.Errorf("SessionIDs(m1) = %v, want [ses_a ses_b]", ids)
+	}
+	if n, err := ix.CountSessions(""); err != nil || n != 3 {
+		t.Errorf("CountSessions() = (%d, %v), want 3", n, err)
+	}
+	if n, err := ix.CountSessions("m1"); err != nil || n != 2 {
+		t.Errorf("CountSessions(m1) = (%d, %v), want 2", n, err)
+	}
+}
+
+func TestApplyMergeMovesDedupesAndKeepsFTS(t *testing.T) {
+	ix := openTestIndex(t)
+
+	// Distinct live data across machines.
+	applyDoc(t, ix, "target", docOptions{
+		SessionID: "ses_target_only", ProjectID: "p", Title: "target only", Updated: 1000,
+		Messages: []map[string]any{userMsg("m1", "target only body", 900)},
+	})
+	applyDoc(t, ix, "source", docOptions{
+		SessionID: "ses_move", ProjectID: "p", Title: "moved session", Updated: 2000,
+		Messages: []map[string]any{
+			userMsg("m1", "moved search needle", 1900),
+			assistantMsg("m2", 1950, toolPart("shell", "completed", map[string]any{"cmd": "pwd"}, false)),
+		},
+	})
+	// Duplicate session: target newer.
+	applyDoc(t, ix, "target", docOptions{
+		SessionID: "ses_dup_target_newer", ProjectID: "p", Title: "target newer", Updated: 5000,
+		Messages: []map[string]any{userMsg("m1", "target newer body", 4900)},
+	})
+	applyDoc(t, ix, "source", docOptions{
+		SessionID: "ses_dup_target_newer", ProjectID: "p", Title: "source older", Updated: 3000,
+		Messages: []map[string]any{userMsg("m1", "source older body", 2900)},
+	})
+	// Duplicate session: source newer.
+	applyDoc(t, ix, "target", docOptions{
+		SessionID: "ses_dup_source_newer", ProjectID: "p", Title: "target older", Updated: 3000,
+		Messages: []map[string]any{userMsg("m1", "target older body", 2900)},
+	})
+	applyDoc(t, ix, "source", docOptions{
+		SessionID: "ses_dup_source_newer", ProjectID: "p", Title: "source newer", Updated: 6000,
+		Messages: []map[string]any{userMsg("m1", "source newer needle", 5900)},
+	})
+	// Duplicate session: tie keeps target.
+	applyDoc(t, ix, "target", docOptions{
+		SessionID: "ses_dup_tie", ProjectID: "p", Title: "target tie", Updated: 4000,
+		Messages: []map[string]any{userMsg("m1", "target tie body", 3900)},
+	})
+	applyDoc(t, ix, "source", docOptions{
+		SessionID: "ses_dup_tie", ProjectID: "p", Title: "source tie", Updated: 4000,
+		Messages: []map[string]any{userMsg("m1", "source tie body", 3900)},
+	})
+	// Same content hash ingested on both machines: session_versions must dedupe.
+	sharedOpts := docOptions{SessionID: "ses_shared", ProjectID: "p", Title: "shared", Updated: 2500}
+	sharedRaw := docRaw(t, sharedOpts)
+	sharedRec := makeRecord(sharedOpts, sharedRaw)
+	sharedRec.MachineID = "source"
+	if err := ix.Apply(sharedRec, sharedRaw); err != nil {
+		t.Fatalf("Apply(shared source): %v", err)
+	}
+	sharedTargetRec := sharedRec
+	sharedTargetRec.MachineID = "target"
+	if err := ix.Apply(sharedTargetRec, sharedRaw); err != nil {
+		t.Fatalf("Apply(shared target): %v", err)
+	}
+
+	objectsBefore := countRows(t, ix, "objects")
+	if err := ix.ApplyMerge("source", "target"); err != nil {
+		t.Fatalf("ApplyMerge() error = %v", err)
+	}
+	if objectsBefore != countRows(t, ix, "objects") {
+		t.Error("objects rows changed during machine merge")
+	}
+
+	if got := countRows(t, ix, "sessions"); got != 6 {
+		t.Errorf("sessions after merge = %d, want 6", got)
+	}
+	sourceSessions, err := ix.ListSessions(SessionFilter{MachineID: "source"})
+	if err != nil || len(sourceSessions) != 0 {
+		t.Errorf("source sessions after merge = %+v, %v; want none", sourceSessions, err)
+	}
+	targetSessions, err := ix.ListSessions(SessionFilter{MachineID: "target"})
+	if err != nil || len(targetSessions) != 6 {
+		t.Fatalf("target sessions after merge = %d, %v; want 6", len(targetSessions), err)
+	}
+
+	assertTitle := func(sessionID, wantTitle string) {
+		t.Helper()
+		matches, err := ix.LookupSession(sessionID, "")
+		if err != nil {
+			t.Fatalf("LookupSession(%s) error = %v", sessionID, err)
+		}
+		if len(matches) != 1 || matches[0].MachineID != "target" || matches[0].Title != wantTitle {
+			t.Errorf("LookupSession(%s) = %+v, want single target session titled %q", sessionID, matches, wantTitle)
+		}
+	}
+	assertTitle("ses_move", "moved session")
+	assertTitle("ses_dup_target_newer", "target newer")
+	assertTitle("ses_dup_source_newer", "source newer")
+	assertTitle("ses_dup_tie", "target tie")
+	assertTitle("ses_shared", "shared")
+
+	if hits, err := ix.SearchMessages("moved search needle", SessionFilter{}); err != nil || len(hits) != 1 || hits[0].MachineID != "target" || hits[0].SessionID != "ses_move" {
+		t.Errorf("search moved message = %+v, %v; want target ses_move", hits, err)
+	}
+	for _, query := range []string{"source older body", "target older body", "source tie body"} {
+		if hits, err := ix.SearchMessages(query, SessionFilter{}); err != nil || len(hits) != 0 {
+			t.Errorf("search %q after merge = %+v, %v; want none", query, hits, err)
+		}
+	}
+	for _, query := range []string{"target newer body", "source newer needle", "target tie body"} {
+		if hits, err := ix.SearchMessages(query, SessionFilter{}); err != nil || len(hits) != 1 {
+			t.Errorf("search %q after merge = %+v, %v; want 1 hit", query, hits, err)
+		}
+	}
+
+	var sourceMessages, sourceTools, sourceVersions, sourceVersionShared, targetVersionShared int
+	check := func(query string, dest *int) {
+		t.Helper()
+		if err := ix.Database().QueryRow(query).Scan(dest); err != nil {
+			t.Fatalf("query %q: %v", query, err)
+		}
+	}
+	check(`SELECT COUNT(*) FROM messages WHERE machine_id = 'source'`, &sourceMessages)
+	check(`SELECT COUNT(*) FROM tool_calls WHERE machine_id = 'source'`, &sourceTools)
+	check(`SELECT COUNT(*) FROM session_versions WHERE machine_id = 'source'`, &sourceVersions)
+	check(`SELECT COUNT(*) FROM session_versions WHERE machine_id = 'target' AND hash = '`+sharedRec.Hash+`'`, &targetVersionShared)
+	check(`SELECT COUNT(*) FROM session_versions WHERE machine_id = 'source' AND hash = '`+sharedRec.Hash+`'`, &sourceVersionShared)
+	if sourceMessages != 0 || sourceTools != 0 || sourceVersions != 0 || sourceVersionShared != 0 {
+		t.Errorf("source rows remain after merge: messages=%d tools=%d versions=%d sharedVersions=%d",
+			sourceMessages, sourceTools, sourceVersions, sourceVersionShared)
+	}
+	if targetVersionShared != 1 {
+		t.Errorf("target shared version rows = %d, want 1", targetVersionShared)
+	}
+	var movedTools int
+	check(`SELECT COUNT(*) FROM tool_calls WHERE machine_id = 'target' AND session_id = 'ses_move' AND tool_name = 'shell'`, &movedTools)
+	if movedTools != 1 {
+		t.Errorf("moved tool calls = %d, want 1", movedTools)
+	}
+
+	stats, err := ix.Stats(0, 0, "machine")
+	if err != nil {
+		t.Fatalf("Stats() error = %v", err)
+	}
+	if len(stats) != 1 || stats[0].Key != "target" || stats[0].Sessions != 6 {
+		t.Errorf("Stats(machine) after merge = %+v, want target with 6 sessions", stats)
+	}
+	if err := ix.ApplyMerge("target", "target"); err == nil {
+		t.Error("ApplyMerge(same) error = nil, want error")
+	}
+	if err := ix.ApplyMerge("", "target"); err == nil {
+		t.Error("ApplyMerge(empty) error = nil, want error")
+	}
+}
+
 func TestOpenRejectsEmptyPath(t *testing.T) {
 	if _, err := Open("  "); err == nil {
 		t.Error("Open(blank) succeeded, want error")
