@@ -393,21 +393,45 @@ func (ix *Index) ListSessions(f SessionFilter) ([]SessionSummary, error) {
 		args = append(args, f.To)
 	}
 
-	query := `SELECT machine_id, session_id, COALESCE(project_id, ''), COALESCE(directory, ''),
+	const selectCols = `SELECT machine_id, session_id, COALESCE(project_id, ''), COALESCE(directory, ''),
 		COALESCE(subpath, ''), COALESCE(title, ''), COALESCE(parent_id, ''), COALESCE(agent, ''),
 		COALESCE(model_id, ''), COALESCE(model_provider, ''), COALESCE(outcome, ''), latest_hash,
 		cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
 		COALESCE(time_created, 0), COALESCE(time_updated, 0), message_count, part_count
 		FROM sessions`
+	query := selectCols
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
 	query += " ORDER BY COALESCE(time_updated, 0) DESC, machine_id, session_id LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 
+	return ix.querySessions(query, args...)
+}
+
+// LookupSession returns the session summaries with session_id, restricted to
+// machineID when non-empty, ordered by machine_id. A session ID may exist on
+// more than one machine.
+func (ix *Index) LookupSession(sessionID, machineID string) ([]SessionSummary, error) {
+	query := `SELECT machine_id, session_id, COALESCE(project_id, ''), COALESCE(directory, ''),
+		COALESCE(subpath, ''), COALESCE(title, ''), COALESCE(parent_id, ''), COALESCE(agent, ''),
+		COALESCE(model_id, ''), COALESCE(model_provider, ''), COALESCE(outcome, ''), latest_hash,
+		cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
+		COALESCE(time_created, 0), COALESCE(time_updated, 0), message_count, part_count
+		FROM sessions WHERE session_id = ?`
+	args := []any{sessionID}
+	if machineID != "" {
+		query += " AND machine_id = ?"
+		args = append(args, machineID)
+	}
+	query += " ORDER BY machine_id"
+	return ix.querySessions(query, args...)
+}
+
+func (ix *Index) querySessions(query string, args ...any) ([]SessionSummary, error) {
 	rows, err := ix.db.Query(query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("list sessions: %w", err)
+		return nil, fmt.Errorf("query sessions: %w", err)
 	}
 	defer rows.Close()
 

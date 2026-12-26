@@ -274,6 +274,64 @@ func TestApplyAndList(t *testing.T) {
 	}
 }
 
+func TestLookupSessionAcrossMachines(t *testing.T) {
+	ix := openTestIndex(t)
+	applyDoc(t, ix, "m1", docOptions{
+		SessionID: "ses_shared", ProjectID: "p1", Title: "On m1", Updated: 200,
+		Messages: []map[string]any{userMsg("msg_1", "m1 body", 201)},
+	})
+	applyDoc(t, ix, "m2", docOptions{
+		SessionID: "ses_shared", ProjectID: "p2", Title: "On m2", Updated: 300,
+		Messages: []map[string]any{userMsg("msg_1", "m2 body", 301)},
+	})
+	applyDoc(t, ix, "m1", docOptions{
+		SessionID: "ses_unique", ProjectID: "p1", Title: "Unique", Updated: 400,
+		Messages: []map[string]any{userMsg("msg_1", "unique body", 401)},
+	})
+
+	all, err := ix.LookupSession("ses_shared", "")
+	if err != nil {
+		t.Fatalf("LookupSession(shared, all) error = %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("LookupSession(shared, all) len = %d, want 2", len(all))
+	}
+	if all[0].MachineID != "m1" || all[0].Title != "On m1" || all[1].MachineID != "m2" || all[1].Title != "On m2" {
+		t.Errorf("LookupSession(shared, all) = %+v", all)
+	}
+
+	one, err := ix.LookupSession("ses_shared", "m2")
+	if err != nil {
+		t.Fatalf("LookupSession(shared, m2) error = %v", err)
+	}
+	if len(one) != 1 || one[0].MachineID != "m2" || one[0].SessionID != "ses_shared" || one[0].Title != "On m2" {
+		t.Errorf("LookupSession(shared, m2) = %+v", one)
+	}
+
+	unique, err := ix.LookupSession("ses_unique", "m1")
+	if err != nil {
+		t.Fatalf("LookupSession(unique, m1) error = %v", err)
+	}
+	if len(unique) != 1 || unique[0].SessionID != "ses_unique" {
+		t.Errorf("LookupSession(unique, m1) = %+v", unique)
+	}
+
+	none, err := ix.LookupSession("ses_missing", "")
+	if err != nil {
+		t.Fatalf("LookupSession(missing) error = %v", err)
+	}
+	if len(none) != 0 {
+		t.Errorf("LookupSession(missing) = %+v, want none", none)
+	}
+	none, err = ix.LookupSession("ses_shared", "m3")
+	if err != nil {
+		t.Fatalf("LookupSession(shared, m3) error = %v", err)
+	}
+	if len(none) != 0 {
+		t.Errorf("LookupSession(shared, m3) = %+v, want none", none)
+	}
+}
+
 func TestApplyNewerVersionReplacesAndOlderIgnored(t *testing.T) {
 	ix := openTestIndex(t)
 
