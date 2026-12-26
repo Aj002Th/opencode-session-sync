@@ -1,0 +1,824 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opencode-sync</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f6f8;
+    --panel: #ffffff;
+    --text: #1c2430;
+    --muted: #667085;
+    --border: #d9dee7;
+    --accent: #2563eb;
+    --accent-text: #ffffff;
+    --ok: #15803d;
+    --warn: #b45309;
+    --err: #b91c1c;
+    --code-bg: #f0f2f5;
+    --row-hover: #eef4ff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f141b;
+      --panel: #171e28;
+      --text: #e6edf5;
+      --muted: #94a3b8;
+      --border: #2a3442;
+      --accent: #4f8cff;
+      --accent-text: #0b1220;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --code-bg: #0d1219;
+      --row-hover: #1d2a3d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand { font-weight: 700; font-size: 17px; letter-spacing: .2px; }
+  .brand span { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 8px; }
+  .token-box {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .token-box label { color: var(--muted); font-size: 12px; }
+  .token-box.needs-auth input { border-color: var(--err); box-shadow: 0 0 0 2px color-mix(in srgb, var(--err) 20%, transparent); }
+  input, select, button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+  }
+  input:focus, select:focus, button:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button {
+    cursor: pointer;
+    background: var(--accent);
+    color: var(--accent-text);
+    border-color: transparent;
+    font-weight: 600;
+  }
+  button.secondary {
+    background: transparent;
+    color: var(--text);
+    border-color: var(--border);
+    font-weight: 500;
+  }
+  nav.tabs {
+    display: flex;
+    gap: 4px;
+    padding: 0 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  nav.tabs button {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 10px 14px;
+    font-weight: 600;
+  }
+  nav.tabs button.active {
+    color: var(--text);
+    border-bottom-color: var(--accent);
+  }
+  main { padding: 20px; max-width: 1300px; margin: 0 auto; }
+  section.tab { display: none; }
+  section.tab.active { display: block; }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .toolbar h2 { margin: 0; font-size: 16px; }
+  .toolbar .spacer { flex: 1; }
+  .banner {
+    margin: 12px 20px 0;
+    padding: 10px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .banner.error { color: var(--err); border-color: var(--err); }
+  .hidden { display: none !important; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover { background: var(--row-hover); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .status { font-weight: 600; }
+  .status.ok { color: var(--ok); }
+  .status.failing, .status.never { color: var(--warn); }
+  .status.archived { color: var(--muted); }
+  .empty { padding: 24px; text-align: center; color: var(--muted); }
+  .list { list-style: none; margin: 0; padding: 0; }
+  .list > li {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .list > li:last-child { border-bottom: none; }
+  .hit { cursor: pointer; }
+  .hit:hover { background: var(--row-hover); }
+  .hit-title { font-weight: 600; }
+  .hit-text {
+    margin-top: 4px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .session-meta {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 8px 18px;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .meta-item .k { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .4px; }
+  .meta-item .v { word-break: break-all; }
+  .messages { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .message {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    background: var(--bg);
+  }
+  .message-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .badge {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+  }
+  .entry { white-space: pre-wrap; word-break: break-word; }
+  .entry + .entry { margin-top: 8px; }
+  .tool-entry {
+    border-left: 3px solid var(--accent);
+    padding-left: 10px;
+  }
+  .tool-head { font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .tool-input {
+    margin: 4px 0 0;
+    padding: 8px;
+    background: var(--code-bg);
+    border-radius: 4px;
+    overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .loading { color: var(--muted); padding: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">opencode-sync <span>会话归档 / Session Archive</span></div>
+  <div class="token-box" id="tokenBox">
+    <label for="tokenInput">Ops Token</label>
+    <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="API token">
+    <button type="button" id="saveTokenBtn">保存并连接</button>
+  </div>
+</header>
+
+<div id="errorBanner" class="banner error hidden" role="alert"></div>
+
+<nav class="tabs" aria-label="主导航">
+  <button type="button" data-tab="machines" class="active">机器</button>
+  <button type="button" data-tab="sessions">会话</button>
+  <button type="button" data-tab="detail">会话详情</button>
+  <button type="button" data-tab="search">搜索</button>
+</nav>
+
+<main>
+  <section id="tab-machines" class="tab active">
+    <div class="toolbar">
+      <h2>机器</h2>
+      <span class="spacer"></span>
+      <button type="button" id="refreshMachinesBtn" class="secondary">刷新</button>
+    </div>
+    <div class="card">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>显示名</th>
+              <th>MACHINE_ID</th>
+              <th>主机名</th>
+              <th>模式</th>
+              <th>状态 / 失败次数</th>
+              <th>最后错误</th>
+              <th>最近在线</th>
+            </tr>
+          </thead>
+          <tbody id="machinesBody">
+            <tr><td colspan="7" class="empty">加载中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-sessions" class="tab">
+    <div class="toolbar">
+      <h2>会话</h2>
+      <label for="machineFilter" class="muted">机器</label>
+      <select id="machineFilter">
+        <option value="">全部机器</option>
+      </select>
+      <span class="spacer"></span>
+      <button type="button" id="refreshSessionsBtn" class="secondary">刷新</button>
+    </div>
+    <div class="card">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>标题</th>
+              <th>机器</th>
+              <th>SESSION_ID</th>
+              <th>更新时间</th>
+              <th>消息数</th>
+            </tr>
+          </thead>
+          <tbody id="sessionsBody">
+            <tr><td colspan="5" class="empty">加载中…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-detail" class="tab">
+    <div class="toolbar">
+      <h2 id="detailHeading">会话详情</h2>
+      <span class="spacer"></span>
+      <button type="button" id="backToSessionsBtn" class="secondary">返回会话列表</button>
+    </div>
+    <div class="card" id="detailCard">
+      <div class="empty" id="detailEmpty">从“会话”列表中选择一条会话查看详情。</div>
+      <div id="detailContent" class="hidden"></div>
+    </div>
+  </section>
+
+  <section id="tab-search" class="tab">
+    <div class="toolbar">
+      <h2>搜索</h2>
+      <form id="searchForm" class="toolbar" style="margin:0;">
+        <input id="searchInput" type="search" placeholder="搜索消息文本…" aria-label="搜索关键词">
+        <label for="searchMachine" class="muted">机器</label>
+        <select id="searchMachine">
+          <option value="">全部机器</option>
+        </select>
+        <button type="submit">搜索</button>
+      </form>
+    </div>
+    <div class="card">
+      <ul id="searchResults" class="list">
+        <li class="empty">输入关键词开始搜索。</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  const TOKEN_KEY = 'opsToken';
+  const state = {
+    machines: [],
+    machinesById: new Map(),
+    activeTab: 'machines',
+    detail: null,
+    detailSeq: 0,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const tokenInput = $('tokenInput');
+  const tokenBox = $('tokenBox');
+  const errorBanner = $('errorBanner');
+
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function getToken() {
+    return (localStorage.getItem(TOKEN_KEY) || '').trim();
+  }
+
+  function setToken(token) {
+    localStorage.setItem(TOKEN_KEY, token.trim());
+  }
+
+  function showError(message, authFailed) {
+    errorBanner.textContent = message;
+    errorBanner.classList.remove('hidden');
+    if (authFailed) {
+      tokenBox.classList.add('needs-auth');
+      tokenInput.focus();
+      tokenInput.select();
+      try { tokenInput.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+    }
+  }
+
+  function hideError() {
+    errorBanner.classList.add('hidden');
+    errorBanner.textContent = '';
+    tokenBox.classList.remove('needs-auth');
+  }
+
+  async function responseError(resp) {
+    let message = 'HTTP ' + resp.status + ' ' + (resp.statusText || '');
+    let text = '';
+    try { text = await resp.text(); } catch (e) {}
+    if (text) {
+      try {
+        const data = JSON.parse(text);
+        if (data && data.error) message = data.error + ' (HTTP ' + resp.status + ')';
+      } catch (e) {
+        message = text.trim() || message;
+      }
+    }
+    return message;
+  }
+
+  async function apiFetch(path, options) {
+    const opts = Object.assign({}, options || {});
+    const headers = Object.assign({}, opts.headers || {});
+    const token = getToken();
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+    opts.headers = headers;
+    const resp = await fetch(path, opts);
+    if (resp.status === 401) {
+      try { await resp.text(); } catch (e) {}
+      showError('认证失败（401）：请检查并更新 Ops Token。', true);
+      const err = new Error('Unauthorized');
+      err.status = 401;
+      throw err;
+    }
+    if (!resp.ok) {
+      const message = await responseError(resp);
+      throw new Error(message);
+    }
+    return resp;
+  }
+
+  function formatTime(ms) {
+    if (!ms || Number(ms) <= 0) return '-';
+    const d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return '-';
+    return d.toLocaleString();
+  }
+
+  function machineName(machineId) {
+    const m = state.machinesById.get(machineId);
+    if (m && m.display_name) return m.display_name;
+    return machineId || '-';
+  }
+
+  function machineStatus(m) {
+    if (m.archived_at) return 'archived';
+    if (m.consecutive_failures > 0) return 'failing(' + m.consecutive_failures + ')';
+    if (!m.last_seen_at) return 'never';
+    return 'ok';
+  }
+
+  function statusClass(status) {
+    if (status === 'ok') return 'ok';
+    if (status === 'archived') return 'archived';
+    if (status.indexOf('failing') === 0) return 'failing';
+    if (status === 'never') return 'never';
+    return '';
+  }
+
+  function updateMachineSelects() {
+    const selects = [$('machineFilter'), $('searchMachine')];
+    for (const select of selects) {
+      const current = select.value;
+      const options = ['<option value="">全部机器</option>'];
+      for (const m of state.machines) {
+        const name = m.display_name || m.machine_id;
+        options.push('<option value="' + esc(name) + '">' + esc(name) + '</option>');
+      }
+      select.innerHTML = options.join('');
+      if (current && state.machines.some(function (m) { return (m.display_name || m.machine_id) === current; })) {
+        select.value = current;
+      }
+    }
+  }
+
+  function renderMachines() {
+    const tbody = $('machinesBody');
+    if (!state.machines.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无机器。</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.machines.map(function (m) {
+      const status = machineStatus(m);
+      return '<tr>' +
+        '<td>' + esc(m.display_name || '-') + '</td>' +
+        '<td class="mono">' + esc(m.machine_id || '-') + '</td>' +
+        '<td>' + esc(m.hostname || '-') + '</td>' +
+        '<td>' + esc(m.mode || '-') + '</td>' +
+        '<td><span class="status ' + statusClass(status) + '">' + esc(status) + '</span>' +
+          ' <span class="muted">/ 失败 ' + esc(m.consecutive_failures || 0) + '</span></td>' +
+        '<td>' + esc(m.last_error || '') + '</td>' +
+        '<td>' + esc(formatTime(m.last_seen_at)) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  async function loadMachines() {
+    const tbody = $('machinesBody');
+    if (!state.machines.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
+    }
+    try {
+      const resp = await apiFetch('/api/v1/machines');
+      const payload = await resp.json();
+      state.machines = Array.isArray(payload.data) ? payload.data : [];
+      state.machinesById = new Map();
+      for (const m of state.machines) state.machinesById.set(m.machine_id, m);
+      hideError();
+      renderMachines();
+      updateMachineSelects();
+    } catch (err) {
+      if (err && err.status === 401) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">需要有效的 Ops Token。</td></tr>';
+      } else {
+        showError('加载机器失败：' + (err && err.message ? err.message : String(err)));
+      }
+    }
+  }
+
+  function renderSessions(sessions) {
+    const tbody = $('sessionsBody');
+    if (!sessions.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无会话。</td></tr>';
+      return;
+    }
+    tbody.innerHTML = sessions.map(function (s) {
+      const sid = esc(s.session_id || '');
+      const mid = esc(s.machine_id || '');
+      return '<tr class="clickable" data-session-id="' + sid + '" data-machine-id="' + mid + '">' +
+        '<td>' + esc(s.title || '(无标题)') + '</td>' +
+        '<td>' + esc(machineName(s.machine_id)) + '</td>' +
+        '<td class="mono">' + sid + '</td>' +
+        '<td>' + esc(formatTime(s.time_updated)) + '</td>' +
+        '<td>' + esc(s.message_count || 0) + '</td>' +
+        '</tr>';
+    }).join('');
+    tbody.querySelectorAll('tr[data-session-id]').forEach(function (row) {
+      row.addEventListener('click', function () {
+        openSession(row.dataset.sessionId, row.dataset.machineId);
+      });
+    });
+  }
+
+  async function loadSessions() {
+    const tbody = $('sessionsBody');
+    tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
+    const machine = $('machineFilter').value;
+    const params = new URLSearchParams();
+    if (machine) params.set('machine', machine);
+    params.set('limit', '100');
+    try {
+      const resp = await apiFetch('/api/v1/sessions?' + params.toString());
+      const payload = await resp.json();
+      hideError();
+      renderSessions(Array.isArray(payload.data) ? payload.data : []);
+    } catch (err) {
+      if (err && err.status === 401) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty">需要有效的 Ops Token。</td></tr>';
+      } else {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty">加载会话失败。</td></tr>';
+        showError('加载会话失败：' + (err && err.message ? err.message : String(err)));
+      }
+    }
+  }
+
+  function flattenMessage(message) {
+    const out = {
+      type: 'message',
+      id: '',
+      time: 0,
+      entries: [],
+    };
+    if (!message || typeof message !== 'object') {
+      out.entries.push({ kind: 'text', text: '(无法解析的消息)' });
+      return out;
+    }
+    out.type = message.type || message.role || 'message';
+    out.id = message.id || '';
+    if (message.time && typeof message.time === 'object') out.time = message.time.created || 0;
+    else if (typeof message.time === 'number') out.time = message.time;
+
+    if (Array.isArray(message.content)) {
+      for (const item of message.content) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.type === 'text') {
+          if (typeof item.text === 'string' && item.text) {
+            out.entries.push({ kind: 'text', text: item.text });
+          }
+        } else if (item.type === 'tool') {
+          let input = null;
+          let status = '';
+          if (item.state && typeof item.state === 'object') {
+            if (Object.prototype.hasOwnProperty.call(item.state, 'input')) input = item.state.input;
+            if (typeof item.state.status === 'string') status = item.state.status;
+          }
+          let inputText;
+          try { inputText = JSON.stringify(input); } catch (e) { inputText = String(input); }
+          if (inputText === undefined) inputText = 'null';
+          out.entries.push({
+            kind: 'tool',
+            name: item.name || 'tool',
+            status: status,
+            input: inputText,
+          });
+        } else if (typeof item.text === 'string' && item.text) {
+          out.entries.push({ kind: 'text', text: item.text });
+        }
+      }
+    } else if (out.type === 'compaction') {
+      if (typeof message.summary === 'string' && message.summary) {
+        out.entries.push({ kind: 'text', text: message.summary });
+      } else if (typeof message.text === 'string' && message.text) {
+        out.entries.push({ kind: 'text', text: message.text });
+      }
+    } else if (typeof message.text === 'string' && message.text) {
+      out.entries.push({ kind: 'text', text: message.text });
+    }
+
+    if (!out.entries.length && typeof message.text === 'string' && message.text) {
+      out.entries.push({ kind: 'text', text: message.text });
+    }
+    if (!out.entries.length && typeof message.summary === 'string' && message.summary) {
+      out.entries.push({ kind: 'text', text: message.summary });
+    }
+    return out;
+  }
+
+  function renderMessageEntries(entries) {
+    if (!entries.length) return '<div class="entry muted">(空消息)</div>';
+    return entries.map(function (entry) {
+      if (entry.kind === 'tool') {
+        const status = entry.status ? ' <span class="muted">· ' + esc(entry.status) + '</span>' : '';
+        return '<div class="entry tool-entry">' +
+          '<div class="tool-head">tool: ' + esc(entry.name) + status + '</div>' +
+          '<pre class="tool-input">' + esc(entry.input) + '</pre>' +
+          '</div>';
+      }
+      return '<div class="entry">' + esc(entry.text) + '</div>';
+    }).join('');
+  }
+
+  function renderDetail(sessionId, machineId, doc) {
+    const info = (doc && typeof doc.info === 'object' && doc.info) ? doc.info : {};
+    const messages = (doc && Array.isArray(doc.messages)) ? doc.messages : [];
+    const title = info.title || sessionId;
+    $('detailHeading').textContent = title;
+    const meta = [];
+    meta.push(['标题', title]);
+    meta.push(['SESSION_ID', info.id || sessionId]);
+    meta.push(['机器', machineName(machineId)]);
+    meta.push(['目录', info.location && info.location.directory ? info.location.directory : '-']);
+    if (info.model) {
+      const model = [info.model.providerID, info.model.id].filter(Boolean).join('/');
+      if (model) meta.push(['模型', model]);
+    }
+    meta.push(['创建时间', formatTime(info.time && info.time.created)]);
+    meta.push(['更新时间', formatTime(info.time && info.time.updated)]);
+    meta.push(['消息数', messages.length]);
+
+    const metaHtml = meta.map(function (pair) {
+      return '<div class="meta-item"><span class="k">' + esc(pair[0]) + '</span>' +
+        '<span class="v">' + esc(pair[1]) + '</span></div>';
+    }).join('');
+
+    const messagesHtml = messages.map(function (rawMessage) {
+      const m = flattenMessage(rawMessage);
+      const time = m.time ? formatTime(m.time) : '';
+      return '<div class="message">' +
+        '<div class="message-head">' +
+          '<span class="badge">' + esc(m.type) + '</span>' +
+          (m.id ? '<span class="mono">' + esc(m.id) + '</span>' : '') +
+          (time ? '<span>' + esc(time) + '</span>' : '') +
+        '</div>' +
+        renderMessageEntries(m.entries) +
+        '</div>';
+    }).join('') || '<div class="empty">该会话没有消息。</div>';
+
+    const content = $('detailContent');
+    content.innerHTML = '<div class="session-meta">' + metaHtml + '</div>' +
+      '<div class="messages">' + messagesHtml + '</div>';
+    $('detailEmpty').classList.add('hidden');
+    content.classList.remove('hidden');
+  }
+
+  async function openSession(sessionId, machineId) {
+    if (!sessionId) return;
+    state.detail = { sessionId: sessionId, machineId: machineId || '' };
+    const seq = ++state.detailSeq;
+    switchTab('detail');
+    $('detailHeading').textContent = sessionId;
+    $('detailContent').classList.add('hidden');
+    const empty = $('detailEmpty');
+    empty.classList.remove('hidden');
+    empty.textContent = '加载会话原文中…';
+
+    const params = new URLSearchParams();
+    if (machineId) params.set('machine', machineId);
+    const qs = params.toString();
+    const url = '/api/v1/sessions/' + encodeURIComponent(sessionId) + '/raw' + (qs ? '?' + qs : '');
+    try {
+      const resp = await apiFetch(url);
+      const rawText = await resp.text();
+      if (seq !== state.detailSeq) return;
+      const doc = JSON.parse(rawText);
+      hideError();
+      renderDetail(sessionId, machineId || '', doc);
+    } catch (err) {
+      if (seq !== state.detailSeq) return;
+      if (err && err.status === 401) {
+        empty.textContent = '需要有效的 Ops Token。';
+      } else {
+        empty.textContent = '加载会话详情失败：' + (err && err.message ? err.message : String(err));
+        showError('加载会话详情失败：' + (err && err.message ? err.message : String(err)));
+      }
+    }
+  }
+
+  function renderSearchHits(hits) {
+    const list = $('searchResults');
+    if (!hits.length) {
+      list.innerHTML = '<li class="empty">没有找到匹配的消息。</li>';
+      return;
+    }
+    list.innerHTML = hits.map(function (hit) {
+      const sid = esc(hit.session_id || '');
+      const mid = esc(hit.machine_id || '');
+      return '<li class="hit" data-session-id="' + sid + '" data-machine-id="' + mid + '">' +
+        '<div class="hit-title">' + esc(hit.session_title || '(无标题)') + '</div>' +
+        '<div class="muted">' +
+          esc(machineName(hit.machine_id)) + ' · ' +
+          '<span class="mono">' + sid + '</span> · ' +
+          esc(hit.type || 'message') + ' · ' +
+          esc(formatTime(hit.time_created)) +
+        '</div>' +
+        '<div class="hit-text">' + esc(hit.text || '') + '</div>' +
+        '</li>';
+    }).join('');
+    list.querySelectorAll('li[data-session-id]').forEach(function (li) {
+      li.addEventListener('click', function () {
+        openSession(li.dataset.sessionId, li.dataset.machineId);
+      });
+    });
+  }
+
+  async function runSearch(event) {
+    if (event) event.preventDefault();
+    const q = $('searchInput').value.trim();
+    if (!q) {
+      $('searchResults').innerHTML = '<li class="empty">请输入搜索关键词。</li>';
+      return;
+    }
+    const machine = $('searchMachine').value;
+    const params = new URLSearchParams();
+    params.set('q', q);
+    if (machine) params.set('machine', machine);
+    $('searchResults').innerHTML = '<li class="empty">搜索中…</li>';
+    try {
+      const resp = await apiFetch('/api/v1/search?' + params.toString());
+      const payload = await resp.json();
+      hideError();
+      renderSearchHits(Array.isArray(payload.data) ? payload.data : []);
+    } catch (err) {
+      if (err && err.status === 401) {
+        $('searchResults').innerHTML = '<li class="empty">需要有效的 Ops Token。</li>';
+      } else {
+        $('searchResults').innerHTML = '<li class="empty">搜索失败。</li>';
+        showError('搜索失败：' + (err && err.message ? err.message : String(err)));
+      }
+    }
+  }
+
+  function switchTab(name) {
+    state.activeTab = name;
+    document.querySelectorAll('nav.tabs button').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.tab === name);
+    });
+    document.querySelectorAll('section.tab').forEach(function (section) {
+      section.classList.toggle('active', section.id === 'tab-' + name);
+    });
+    if (name === 'sessions') {
+      if (!state.machines.length) {
+        loadMachines().then(loadSessions);
+      } else {
+        loadSessions();
+      }
+    } else if (name === 'search' && !state.machines.length) {
+      loadMachines();
+    }
+  }
+
+  tokenInput.value = localStorage.getItem(TOKEN_KEY) || '';
+
+  tokenInput.addEventListener('input', function () {
+    setToken(tokenInput.value);
+  });
+
+  tokenInput.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      $('saveTokenBtn').click();
+    }
+  });
+
+  $('saveTokenBtn').addEventListener('click', function () {
+    setToken(tokenInput.value);
+    hideError();
+    if (state.activeTab === 'sessions') {
+      loadMachines().then(loadSessions);
+    } else if (state.activeTab === 'search') {
+      loadMachines();
+    } else if (state.activeTab === 'detail' && state.detail) {
+      openSession(state.detail.sessionId, state.detail.machineId);
+    } else {
+      loadMachines();
+    }
+  });
+
+  document.querySelectorAll('nav.tabs button').forEach(function (btn) {
+    btn.addEventListener('click', function () { switchTab(btn.dataset.tab); });
+  });
+
+  $('refreshMachinesBtn').addEventListener('click', loadMachines);
+  $('refreshSessionsBtn').addEventListener('click', loadSessions);
+  $('machineFilter').addEventListener('change', loadSessions);
+  $('searchForm').addEventListener('submit', runSearch);
+  $('backToSessionsBtn').addEventListener('click', function () { switchTab('sessions'); });
+
+  switchTab('machines');
+  loadMachines();
+})();
+</script>
+</body>
+</html>

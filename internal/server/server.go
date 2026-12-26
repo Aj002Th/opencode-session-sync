@@ -94,6 +94,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /{$}", s.handleUI)
 	s.mux.HandleFunc("POST /api/v1/ingest", s.requireAgent(s.handleIngest))
 	s.mux.HandleFunc("GET /api/v1/machines", s.requireOps(s.handleMachines))
 	s.mux.HandleFunc("GET /api/v1/sessions", s.requireOps(s.handleSessions))

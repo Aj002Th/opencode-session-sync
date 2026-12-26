@@ -69,6 +69,8 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root.PersistentFlags().StringVar(&opts.token, "token", opts.token, "server API token (default $OPENCODE_SYNC_TOKEN)")
 
 	root.AddCommand(
+		newServerCmd(),
+		newAgentCmd(),
 		newMachinesCmd(opts, stdout),
 		newTokensCmd(opts, stdout),
 		newRepoCmd(opts, stdout),

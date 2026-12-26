@@ -437,6 +437,48 @@ func TestRemoteCommandsRequireServerAndToken(t *testing.T) {
 	}
 }
 
+func TestBuildServerAndAgentCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "server", args: []string{"server", "--help"}},
+		{name: "agent", args: []string{"agent", "--help"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, errOut := runCLI(t, tc.args...)
+			if code != 0 {
+				t.Fatalf("%v exit = %d, stderr = %q", tc.args, code, errOut)
+			}
+			combined := out + errOut
+			if !strings.Contains(combined, "--config") {
+				t.Errorf("%s --help output = %q, want --config flag", tc.name, combined)
+			}
+		})
+	}
+
+	for _, name := range []string{"server", "agent"} {
+		t.Run(name+" requires config", func(t *testing.T) {
+			code, _, errOut := runCLI(t, name)
+			if code == 0 {
+				t.Fatalf("%s without --config exit = 0, want non-zero", name)
+			}
+			if !strings.Contains(strings.ToLower(errOut), "config") {
+				t.Errorf("%s without --config stderr = %q, want config error", name, errOut)
+			}
+		})
+		t.Run(name+" missing config file errors", func(t *testing.T) {
+			code, _, errOut := runCLI(t, name, "--config", filepath.Join(t.TempDir(), "missing.yaml"))
+			if code == 0 {
+				t.Fatalf("%s with missing config exit = 0, want non-zero", name)
+			}
+			if !strings.Contains(strings.ToLower(errOut), "config") {
+				t.Errorf("%s with missing config stderr = %q, want config error", name, errOut)
+			}
+		})
+	}
+}
+
 func TestRootNoArgsPrintsHelp(t *testing.T) {
 	code, out, errOut := runCLI(t)
 	if code != 0 {
