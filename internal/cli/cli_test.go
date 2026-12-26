@@ -1,0 +1,467 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Aj002Th/opencode-session-sync/internal/archive"
+	"github.com/Aj002Th/opencode-session-sync/internal/index"
+	"github.com/Aj002Th/opencode-session-sync/internal/state"
+)
+
+func runCLI(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := Execute(args, &stdout, &stderr)
+	return code, stdout.String(), stderr.String()
+}
+
+func makeRawDoc(t *testing.T, sessionID, title string, updated int64, msgs []map[string]any) []byte {
+	t.Helper()
+	if msgs == nil {
+		msgs = []map[string]any{}
+	}
+	info := map[string]any{
+		"id":        sessionID,
+		"projectID": "proj",
+		"title":     title,
+		"agent":     "build",
+		"outcome":   "succeeded",
+		"model":     map[string]any{"id": "claude", "providerID": "anthropic"},
+		"cost":      0.5,
+		"tokens":    map[string]any{"input": 10, "output": 20},
+		"time":      map[string]any{"created": updated - 10, "updated": updated},
+		"location":  map[string]any{"directory": "/work/proj"},
+	}
+	raw, err := json.Marshal(map[string]any{"info": info, "messages": msgs})
+	if err != nil {
+		t.Fatalf("marshal doc: %v", err)
+	}
+	return raw
+}
+
+func TestMachinesAddRenameList(t *testing.T) {
+	dir := t.TempDir()
+
+	code, out, errOut := runCLI(t, "--data-dir", dir, "machines", "add", "--name", "我的台式机")
+	if code != 0 {
+		t.Fatalf("machines add exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(out, "我的台式机") || !strings.Contains(out, "machine_id") {
+		t.Errorf("machines add output = %q, want machine_id and name", out)
+	}
+
+	st, err := state.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open() error = %v", err)
+	}
+	m, err := st.ResolveMachine("我的台式机")
+	if err != nil {
+		st.Close()
+		t.Fatalf("ResolveMachine() error = %v", err)
+	}
+	if m.Mode != "both" {
+		t.Errorf("default mode = %q, want both", m.Mode)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("state.Close() error = %v", err)
+	}
+	if !strings.Contains(out, m.MachineID) {
+		t.Errorf("machines add output = %q, want machine id %q", out, m.MachineID)
+	}
+
+	// Duplicate name fails non-zero.
+	code, _, errOut = runCLI(t, "--data-dir", dir, "machines", "add", "--name", "我的台式机")
+	if code == 0 {
+		t.Error("duplicate machines add exit = 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "already exists") {
+		t.Errorf("duplicate stderr = %q, want already exists", errOut)
+	}
+
+	// Rename.
+	code, _, errOut = runCLI(t, "--data-dir", dir, "machines", "rename", "我的台式机", "工作机")
+	if code != 0 {
+		t.Fatalf("machines rename exit = %d, stderr = %q", code, errOut)
+	}
+
+	// List shows table columns, new name, and machine id.
+	code, out, errOut = runCLI(t, "--data-dir", dir, "machines", "list")
+	if code != 0 {
+		t.Fatalf("machines list exit = %d, stderr = %q", code, errOut)
+	}
+	for _, want := range []string{
+		"NAME", "MACHINE_ID", "HOSTNAME", "MODE", "STATUS", "LAST_SEEN", "LAST_ERROR",
+		"工作机", m.MachineID, "both", "never",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("machines list output = %q, want contains %q", out, want)
+		}
+	}
+
+	// Archive hides from default list and appears with --all marked archived.
+	code, _, errOut = runCLI(t, "--data-dir", dir, "machines", "archive", "工作机")
+	if code != 0 {
+		t.Fatalf("machines archive exit = %d, stderr = %q", code, errOut)
+	}
+	code, out, _ = runCLI(t, "--data-dir", dir, "machines", "list")
+	if code != 0 {
+		t.Errorf("machines list exit = %d", code)
+	}
+	if strings.Contains(out, "工作机") {
+		t.Errorf("machines list (default) = %q, archived machine should be hidden", out)
+	}
+	code, out, _ = runCLI(t, "--data-dir", dir, "machines", "list", "--all")
+	if code != 0 {
+		t.Errorf("machines list --all exit = %d", code)
+	}
+	if !strings.Contains(out, "工作机") || !strings.Contains(out, "archived") {
+		t.Errorf("machines list --all = %q, want archived machine", out)
+	}
+}
+
+func TestTokensCreateAndVerify(t *testing.T) {
+	dir := t.TempDir()
+	code, _, errOut := runCLI(t, "--data-dir", dir, "machines", "add", "--name", "agent-box")
+	if code != 0 {
+		t.Fatalf("machines add exit = %d, stderr = %q", code, errOut)
+	}
+
+	code, out, errOut := runCLI(t, "--data-dir", dir, "tokens", "create", "--machine", "agent-box")
+	if code != 0 {
+		t.Fatalf("tokens create exit = %d, stderr = %q", code, errOut)
+	}
+	var token, tokenID string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "token:"):
+			token = strings.TrimSpace(strings.TrimPrefix(line, "token:"))
+		case strings.HasPrefix(line, "token_id:"):
+			tokenID = strings.TrimSpace(strings.TrimPrefix(line, "token_id:"))
+		}
+	}
+	if !strings.HasPrefix(token, "ocs_") {
+		t.Fatalf("tokens create output = %q, no ocs_ token found", out)
+	}
+	if tokenID == "" {
+		t.Fatalf("tokens create output = %q, no token_id found", out)
+	}
+
+	st, err := state.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open() error = %v", err)
+	}
+	defer st.Close()
+	m, err := st.ResolveMachine("agent-box")
+	if err != nil {
+		t.Fatalf("ResolveMachine() error = %v", err)
+	}
+	machineID, ok, err := st.VerifyAgentToken(token)
+	if err != nil {
+		t.Fatalf("VerifyAgentToken() error = %v", err)
+	}
+	if !ok || machineID != m.MachineID {
+		t.Errorf("VerifyAgentToken() = (%q, %v), want (%q, true)", machineID, ok, m.MachineID)
+	}
+}
+
+func TestRepoRebuildPreservesStateDb(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.db")
+
+	st, err := state.Open(statePath)
+	if err != nil {
+		t.Fatalf("state.Open() error = %v", err)
+	}
+	m, err := st.AddMachine("保留我", "both")
+	if err != nil {
+		st.Close()
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("state.Close() error = %v", err)
+	}
+	beforeState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state.db: %v", err)
+	}
+
+	repo, err := archive.Open(dir)
+	if err != nil {
+		t.Fatalf("archive.Open() error = %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("index.Open() error = %v", err)
+	}
+	docs := []struct {
+		id      string
+		title   string
+		updated int64
+	}{
+		{"ses_a", "会话A", 1000},
+		{"ses_b", "会话B", 2000},
+	}
+	for _, d := range docs {
+		raw := makeRawDoc(t, d.id, d.title, d.updated, nil)
+		rec := archive.Record{
+			SessionID:      d.id,
+			MachineID:      m.MachineID,
+			Hostname:       "host",
+			ProjectID:      "proj",
+			Directory:      "/work/proj",
+			SessionUpdated: d.updated,
+			ExportedAt:     5000,
+			Source:         "pull",
+		}
+		hash, dup, err := repo.Ingest(rec, raw)
+		if err != nil || dup {
+			idx.Close()
+			t.Fatalf("repo.Ingest(%s) = (%q, %v, %v)", d.id, hash, dup, err)
+		}
+		rec.Hash = hash
+		if err := idx.Apply(rec, raw); err != nil {
+			idx.Close()
+			t.Fatalf("idx.Apply(%s) error = %v", d.id, err)
+		}
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatalf("index.Close() error = %v", err)
+	}
+
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		os.Remove(filepath.Join(dir, "index.db"+suffix))
+	}
+
+	code, out, errOut := runCLI(t, "--data-dir", dir, "repo", "rebuild")
+	if code != 0 {
+		t.Fatalf("repo rebuild exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(out, "2") {
+		t.Errorf("repo rebuild output = %q, want replayed count 2", out)
+	}
+
+	idx2, err := index.Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("index.Open() after rebuild error = %v", err)
+	}
+	sessions, err := idx2.ListSessions(index.SessionFilter{})
+	if err != nil {
+		idx2.Close()
+		t.Fatalf("ListSessions() error = %v", err)
+	}
+	if err := idx2.Close(); err != nil {
+		t.Fatalf("index.Close() error = %v", err)
+	}
+	if len(sessions) != 2 {
+		t.Errorf("sessions after rebuild = %d, want 2 (%+v)", len(sessions), sessions)
+	}
+
+	afterState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state.db after rebuild: %v", err)
+	}
+	if !bytes.Equal(beforeState, afterState) {
+		t.Error("state.db bytes changed during repo rebuild")
+	}
+
+	st2, err := state.Open(statePath)
+	if err != nil {
+		t.Fatalf("state.Open() after rebuild error = %v", err)
+	}
+	machines, err := st2.ListMachines(false)
+	if err != nil {
+		st2.Close()
+		t.Fatalf("ListMachines() error = %v", err)
+	}
+	st2.Close()
+	found := false
+	for _, machine := range machines {
+		if machine.DisplayName == "保留我" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("machines = %+v, want machine named 保留我", machines)
+	}
+}
+
+func TestSessionsListSearchShowAgainstFakeServer(t *testing.T) {
+	rawDoc := makeRawDoc(t, "ses_1", "修复登录", 1700000000000, []map[string]any{
+		{
+			"id":   "msg_1",
+			"type": "user",
+			"text": "请修复登录问题",
+			"time": map[string]any{"created": 1700000000000},
+		},
+		{
+			"id":   "msg_2",
+			"type": "assistant",
+			"time": map[string]any{"created": 1700000001000},
+			"content": []map[string]any{
+				{"type": "text", "text": "好的，我来检查"},
+				{"type": "tool", "name": "bash", "state": map[string]any{
+					"status": "completed",
+					"input":  map[string]any{"cmd": "ls"},
+				}},
+			},
+		},
+	})
+	summary := index.SessionSummary{
+		MachineID:     "m1",
+		SessionID:     "ses_1",
+		Title:         "修复登录",
+		Directory:     "/work/proj",
+		ModelID:       "claude",
+		ModelProvider: "anthropic",
+		TimeUpdated:   1700000000000,
+		MessageCount:  2,
+	}
+	summaryJSON, _ := json.Marshal(summary)
+
+	var gotListMachine, gotSearchQ, gotShowMachine string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ops-token" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			io.WriteString(w, `{"error":"invalid or missing api token"}`)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/machines":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"data":[{"machine_id":"m1","display_name":"桌面机","mode":"both"}]}`)
+		case "/api/v1/sessions":
+			gotListMachine = r.URL.Query().Get("machine")
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"data": []index.SessionSummary{summary}})
+		case "/api/v1/search":
+			gotSearchQ = r.URL.Query().Get("q")
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"data":[{"machine_id":"m1","session_id":"ses_1","session_title":"修复登录","message_id":"msg_1","type":"user","text":"请修复登录问题 hello 世界","time_created":1700000000000}]}`)
+		case "/api/v1/sessions/ses_1/raw":
+			gotShowMachine = r.URL.Query().Get("machine")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Archive-Hash", "abc123")
+			w.Header().Set("X-Session-Summary", string(summaryJSON))
+			w.Write(rawDoc)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// sessions list
+	code, out, errOut := runCLI(t, "--server", srv.URL, "--token", "ops-token", "sessions", "list", "--host", "桌面机")
+	if code != 0 {
+		t.Fatalf("sessions list exit = %d, stderr = %q", code, errOut)
+	}
+	if gotListMachine != "桌面机" {
+		t.Errorf("sessions list machine query = %q, want 桌面机", gotListMachine)
+	}
+	for _, want := range []string{"MACHINE", "SESSION_ID", "UPDATED", "MESSAGES", "TITLE", "桌面机", "ses_1", "修复登录", "2"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("sessions list output = %q, want contains %q", out, want)
+		}
+	}
+
+	// sessions search
+	code, out, errOut = runCLI(t, "--server", srv.URL, "--token", "ops-token", "sessions", "search", "登录", "--host", "桌面机")
+	if code != 0 {
+		t.Fatalf("sessions search exit = %d, stderr = %q", code, errOut)
+	}
+	if gotSearchQ != "登录" {
+		t.Errorf("search q = %q, want 登录", gotSearchQ)
+	}
+	for _, want := range []string{"MACHINE", "SESSION_ID", "TIME", "TEXT", "桌面机", "ses_1", "hello 世界"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("sessions search output = %q, want contains %q", out, want)
+		}
+	}
+
+	// sessions show
+	code, out, errOut = runCLI(t, "--server", srv.URL, "--token", "ops-token", "sessions", "show", "ses_1")
+	if code != 0 {
+		t.Fatalf("sessions show exit = %d, stderr = %q", code, errOut)
+	}
+	if gotShowMachine != "" {
+		t.Errorf("sessions show machine query = %q, want empty", gotShowMachine)
+	}
+	for _, want := range []string{"ses_1", "修复登录", "/work/proj", "claude", "anthropic", "[user]", "请修复登录问题", "[assistant]", "好的", "bash", "ls"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("sessions show output = %q, want contains %q", out, want)
+		}
+	}
+	for _, unwanted := range []string{`"messages"`, `"info"`, `"location"`} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("sessions show output = %q, should not dump raw JSON %q", out, unwanted)
+		}
+	}
+
+	// show with --host forwards machine param
+	code, _, errOut = runCLI(t, "--server", srv.URL, "--token", "ops-token", "sessions", "show", "ses_1", "--host", "桌面机")
+	if code != 0 {
+		t.Fatalf("sessions show --host exit = %d, stderr = %q", code, errOut)
+	}
+	if gotShowMachine != "桌面机" {
+		t.Errorf("sessions show machine query = %q, want 桌面机", gotShowMachine)
+	}
+}
+
+func TestRemoteCommandsRequireServerAndToken(t *testing.T) {
+	t.Setenv("OPENCODE_SYNC_SERVER", "")
+	t.Setenv("OPENCODE_SYNC_TOKEN", "")
+
+	code, _, errOut := runCLI(t, "sessions", "list")
+	if code == 0 {
+		t.Error("sessions list without --server exit = 0, want non-zero")
+	}
+	if !strings.Contains(strings.ToLower(errOut), "server") {
+		t.Errorf("stderr = %q, want helpful server message", errOut)
+	}
+
+	code, _, errOut = runCLI(t, "--server", "http://127.0.0.1:1", "sessions", "list")
+	if code == 0 {
+		t.Error("sessions list without --token exit = 0, want non-zero")
+	}
+	if !strings.Contains(strings.ToLower(errOut), "token") {
+		t.Errorf("stderr = %q, want helpful token message", errOut)
+	}
+}
+
+func TestRootNoArgsPrintsHelp(t *testing.T) {
+	code, out, errOut := runCLI(t)
+	if code != 0 {
+		t.Errorf("root no args exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(out, "Usage:") || !strings.Contains(out, "opencode-sync") {
+		t.Errorf("root help output = %q, want usage", out)
+	}
+	if errOut != "" {
+		t.Errorf("root help stderr = %q, want empty", errOut)
+	}
+
+	code, _, errOut = runCLI(t, "no-such-command")
+	if code == 0 {
+		t.Error("unknown command exit = 0, want non-zero")
+	}
+	if errOut == "" {
+		t.Error("unknown command stderr empty, want error")
+	}
+
+	code, _, errOut = runCLI(t, "--no-such-flag")
+	if code == 0 {
+		t.Error("unknown flag exit = 0, want non-zero")
+	}
+	if errOut == "" {
+		t.Error("unknown flag stderr empty, want error")
+	}
+}
