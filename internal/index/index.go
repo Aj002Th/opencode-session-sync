@@ -1,0 +1,630 @@
+// Package index maintains the rebuildable SQLite index of archived sessions.
+package index
+
+import (
+	"bytes"
+	"database/sql"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/Aj002Th/opencode-session-sync/internal/archive"
+	"github.com/Aj002Th/opencode-session-sync/internal/transfer"
+)
+
+//go:embed schema.sql
+var schemaSQL string
+
+// Index is an open index.db database handle.
+type Index struct {
+	db *sql.DB
+}
+
+// Open opens or initializes the rebuildable index at path.
+func Open(path string) (*Index, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("index path must not be empty")
+	}
+	if path != ":memory:" {
+		if dir := filepath.Dir(path); dir != "." && dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("create index directory: %w", err)
+			}
+		}
+	}
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open index database: %w", err)
+	}
+	if path == ":memory:" {
+		db.SetMaxOpenConns(1)
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ping index database: %w", err)
+	}
+	if _, err := db.Exec(schemaSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("initialize index schema: %w", err)
+	}
+	return &Index{db: db}, nil
+}
+
+// Close closes the underlying database handle.
+func (ix *Index) Close() error {
+	if ix == nil || ix.db == nil {
+		return nil
+	}
+	return ix.db.Close()
+}
+
+// Database exposes the underlying database handle for tests only.
+func (ix *Index) Database() *sql.DB {
+	return ix.db
+}
+
+// partCount counts the content items across the document's messages. A message
+// without a content array counts as one part (its own text/summary body).
+func partCount(doc *transfer.Document) int {
+	total := 0
+	for _, raw := range doc.Messages {
+		var m struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			total++
+			continue
+		}
+		trimmed := bytes.TrimSpace(m.Content)
+		if len(trimmed) > 0 && trimmed[0] == '[' {
+			var items []json.RawMessage
+			if err := json.Unmarshal(trimmed, &items); err == nil {
+				total += len(items)
+				continue
+			}
+		}
+		total++
+	}
+	return total
+}
+
+func nullableInt64(v *int64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// Apply indexes one archive record/raw document in a single transaction. It
+// records the object and session version (insert-or-ignore) and replaces the
+// session's metadata, messages, FTS rows, and tool calls only when the session
+// is absent or the incoming version is at least as new as the stored one.
+func (ix *Index) Apply(rec archive.Record, raw []byte) error {
+	doc, err := transfer.Parse(raw)
+	if err != nil {
+		return err
+	}
+	flatMessages, flatTools := doc.Flatten()
+	info := doc.Info
+
+	tx, err := ix.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin index transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	createdAt := rec.ExportedAt
+	if _, err := tx.Exec(
+		`INSERT OR IGNORE INTO objects(hash, bytes, created_at) VALUES (?, ?, ?)`,
+		rec.Hash, len(raw), createdAt,
+	); err != nil {
+		return fmt.Errorf("insert object: %w", err)
+	}
+
+	if _, err := tx.Exec(
+		`INSERT OR IGNORE INTO session_versions
+			(hash, machine_id, session_id, hostname_snapshot, source, session_updated, exported_at, agent_version)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.Hash, rec.MachineID, rec.SessionID, rec.Hostname, rec.Source,
+		rec.SessionUpdated, rec.ExportedAt, rec.AgentVersion,
+	); err != nil {
+		return fmt.Errorf("insert session version: %w", err)
+	}
+
+	shouldReplace := true
+	var storedUpdated sql.NullInt64
+	err = tx.QueryRow(
+		`SELECT time_updated FROM sessions WHERE machine_id = ? AND session_id = ?`,
+		rec.MachineID, rec.SessionID,
+	).Scan(&storedUpdated)
+	if err == nil {
+		if storedUpdated.Valid && rec.SessionUpdated < storedUpdated.Int64 {
+			shouldReplace = false
+		}
+	} else if err != sql.ErrNoRows {
+		return fmt.Errorf("lookup session: %w", err)
+	}
+
+	if shouldReplace {
+		if err := replaceSession(tx, rec, doc, info, flatMessages, flatTools); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit index transaction: %w", err)
+	}
+	return nil
+}
+
+func replaceSession(
+	tx *sql.Tx,
+	rec archive.Record,
+	doc *transfer.Document,
+	info transfer.Info,
+	flatMessages []transfer.FlatMessage,
+	flatTools []transfer.FlatToolCall,
+) error {
+	// Remove the previous FTS entries before the external-content rows vanish.
+	if _, err := tx.Exec(
+		`INSERT INTO messages_fts(messages_fts, rowid, text)
+		 SELECT 'delete', rowid, text FROM messages WHERE machine_id = ? AND session_id = ?`,
+		rec.MachineID, rec.SessionID,
+	); err != nil {
+		return fmt.Errorf("delete old fts rows: %w", err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM messages WHERE machine_id = ? AND session_id = ?`,
+		rec.MachineID, rec.SessionID,
+	); err != nil {
+		return fmt.Errorf("delete old messages: %w", err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM tool_calls WHERE machine_id = ? AND session_id = ?`,
+		rec.MachineID, rec.SessionID,
+	); err != nil {
+		return fmt.Errorf("delete old tool calls: %w", err)
+	}
+
+	modelID, modelProvider := "", ""
+	if info.Model != nil {
+		modelID = info.Model.ID
+		modelProvider = info.Model.ProviderID
+	}
+	lastIngested := rec.ExportedAt
+	if lastIngested == 0 {
+		lastIngested = time.Now().UnixMilli()
+	}
+
+	if _, err := tx.Exec(
+		`INSERT INTO sessions
+			(machine_id, session_id, project_id, directory, subpath, title, parent_id, agent,
+			 model_id, model_provider, outcome, cost,
+			 tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
+			 time_created, time_updated, time_busy, time_idle, time_viewed, time_archived,
+			 latest_hash, message_count, part_count, last_ingested_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(machine_id, session_id) DO UPDATE SET
+			project_id = excluded.project_id,
+			directory = excluded.directory,
+			subpath = excluded.subpath,
+			title = excluded.title,
+			parent_id = excluded.parent_id,
+			agent = excluded.agent,
+			model_id = excluded.model_id,
+			model_provider = excluded.model_provider,
+			outcome = excluded.outcome,
+			cost = excluded.cost,
+			tokens_input = excluded.tokens_input,
+			tokens_output = excluded.tokens_output,
+			tokens_reasoning = excluded.tokens_reasoning,
+			tokens_cache_read = excluded.tokens_cache_read,
+			tokens_cache_write = excluded.tokens_cache_write,
+			time_created = excluded.time_created,
+			time_updated = excluded.time_updated,
+			time_busy = excluded.time_busy,
+			time_idle = excluded.time_idle,
+			time_viewed = excluded.time_viewed,
+			time_archived = excluded.time_archived,
+			latest_hash = excluded.latest_hash,
+			message_count = excluded.message_count,
+			part_count = excluded.part_count,
+			last_ingested_at = excluded.last_ingested_at`,
+		rec.MachineID, rec.SessionID, info.ProjectID, info.Location.Directory, info.Subpath,
+		info.Title, info.ParentID, info.Agent, modelID, modelProvider, info.Outcome, info.Cost,
+		info.Tokens.Input, info.Tokens.Output, info.Tokens.Reasoning,
+		info.Tokens.CacheRead, info.Tokens.CacheWrite,
+		info.Time.Created, info.Time.Updated,
+		nullableInt64(info.Time.Busy), nullableInt64(info.Time.Idle),
+		nullableInt64(info.Time.Viewed), nullableInt64(info.Time.Archived),
+		rec.Hash, len(flatMessages), partCount(doc), lastIngested,
+	); err != nil {
+		return fmt.Errorf("upsert session: %w", err)
+	}
+
+	for _, m := range flatMessages {
+		if _, err := tx.Exec(
+			`INSERT INTO messages
+				(machine_id, session_id, message_id, seq, type, time_created, agent, model_id,
+				 text, has_tool, cost, tokens_input, tokens_output)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			rec.MachineID, rec.SessionID, m.MessageID, m.Seq, m.Type, m.TimeCreated,
+			m.Agent, m.ModelID, m.Text, boolInt(m.HasTool), m.Cost, m.TokensInput, m.TokensOutput,
+		); err != nil {
+			return fmt.Errorf("insert message %q: %w", m.MessageID, err)
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO messages_fts(rowid, text)
+		 SELECT rowid, text FROM messages WHERE machine_id = ? AND session_id = ?`,
+		rec.MachineID, rec.SessionID,
+	); err != nil {
+		return fmt.Errorf("populate fts rows: %w", err)
+	}
+
+	for _, tc := range flatTools {
+		if _, err := tx.Exec(
+			`INSERT INTO tool_calls
+				(machine_id, session_id, message_id, ordinal, tool_name, status, time_created, truncated)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			rec.MachineID, rec.SessionID, tc.MessageID, tc.Ordinal, tc.ToolName,
+			tc.Status, tc.TimeCreated, boolInt(tc.Truncated),
+		); err != nil {
+			return fmt.Errorf("insert tool call %q: %w", tc.ToolName, err)
+		}
+	}
+	return nil
+}
+
+// Latest returns the stored time_updated and latest_hash for a session.
+func (ix *Index) Latest(machineID, sessionID string) (sessionUpdated int64, hash string, ok bool, err error) {
+	var updated sql.NullInt64
+	err = ix.db.QueryRow(
+		`SELECT time_updated, latest_hash FROM sessions WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	).Scan(&updated, &hash)
+	if err == sql.ErrNoRows {
+		return 0, "", false, nil
+	}
+	if err != nil {
+		return 0, "", false, fmt.Errorf("lookup latest session version: %w", err)
+	}
+	return updated.Int64, hash, true, nil
+}
+
+// SessionRawMeta returns the latest_hash for raw fetch.
+func (ix *Index) SessionRawMeta(machineID, sessionID string) (hash string, ok bool, err error) {
+	err = ix.db.QueryRow(
+		`SELECT latest_hash FROM sessions WHERE machine_id = ? AND session_id = ?`,
+		machineID, sessionID,
+	).Scan(&hash)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("lookup session hash: %w", err)
+	}
+	return hash, true, nil
+}
+
+// SessionFilter narrows session lists and message searches. Zero values mean
+// no filter; Limit <= 0 applies the method's default.
+type SessionFilter struct {
+	MachineID string
+	ProjectID string
+	Query     string
+	Limit     int
+	Offset    int
+	From      int64
+	To        int64
+}
+
+// SessionSummary is one session row with snake_case JSON tags for API/MCP use.
+type SessionSummary struct {
+	MachineID        string  `json:"machine_id"`
+	SessionID        string  `json:"session_id"`
+	ProjectID        string  `json:"project_id"`
+	Directory        string  `json:"directory"`
+	Subpath          string  `json:"subpath"`
+	Title            string  `json:"title"`
+	ParentID         string  `json:"parent_id"`
+	Agent            string  `json:"agent"`
+	ModelID          string  `json:"model_id"`
+	ModelProvider    string  `json:"model_provider"`
+	Outcome          string  `json:"outcome"`
+	LatestHash       string  `json:"latest_hash"`
+	Cost             float64 `json:"cost"`
+	TokensInput      int64   `json:"tokens_input"`
+	TokensOutput     int64   `json:"tokens_output"`
+	TokensReasoning  int64   `json:"tokens_reasoning"`
+	TokensCacheRead  int64   `json:"tokens_cache_read"`
+	TokensCacheWrite int64   `json:"tokens_cache_write"`
+	TimeCreated      int64   `json:"time_created"`
+	TimeUpdated      int64   `json:"time_updated"`
+	MessageCount     int     `json:"message_count"`
+	PartCount        int     `json:"part_count"`
+}
+
+// ListSessions returns sessions with the newest time_updated first.
+func (ix *Index) ListSessions(f SessionFilter) ([]SessionSummary, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	var where []string
+	var args []any
+	if f.MachineID != "" {
+		where = append(where, "machine_id = ?")
+		args = append(args, f.MachineID)
+	}
+	if f.ProjectID != "" {
+		where = append(where, "project_id = ?")
+		args = append(args, f.ProjectID)
+	}
+	if f.Query != "" {
+		where = append(where, "COALESCE(title, '') LIKE '%' || ? || '%'")
+		args = append(args, f.Query)
+	}
+	if f.From > 0 {
+		where = append(where, "time_updated >= ?")
+		args = append(args, f.From)
+	}
+	if f.To > 0 {
+		where = append(where, "time_updated <= ?")
+		args = append(args, f.To)
+	}
+
+	query := `SELECT machine_id, session_id, COALESCE(project_id, ''), COALESCE(directory, ''),
+		COALESCE(subpath, ''), COALESCE(title, ''), COALESCE(parent_id, ''), COALESCE(agent, ''),
+		COALESCE(model_id, ''), COALESCE(model_provider, ''), COALESCE(outcome, ''), latest_hash,
+		cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
+		COALESCE(time_created, 0), COALESCE(time_updated, 0), message_count, part_count
+		FROM sessions`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY COALESCE(time_updated, 0) DESC, machine_id, session_id LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
+
+	rows, err := ix.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer rows.Close()
+
+	sessions := []SessionSummary{}
+	for rows.Next() {
+		var s SessionSummary
+		if err := rows.Scan(
+			&s.MachineID, &s.SessionID, &s.ProjectID, &s.Directory,
+			&s.Subpath, &s.Title, &s.ParentID, &s.Agent,
+			&s.ModelID, &s.ModelProvider, &s.Outcome, &s.LatestHash,
+			&s.Cost, &s.TokensInput, &s.TokensOutput, &s.TokensReasoning,
+			&s.TokensCacheRead, &s.TokensCacheWrite,
+			&s.TimeCreated, &s.TimeUpdated, &s.MessageCount, &s.PartCount,
+		); err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		sessions = append(sessions, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sessions: %w", err)
+	}
+	return sessions, nil
+}
+
+// MessageHit is one flattened message search result.
+type MessageHit struct {
+	MachineID    string `json:"machine_id"`
+	SessionID    string `json:"session_id"`
+	SessionTitle string `json:"session_title"`
+	MessageID    string `json:"message_id"`
+	Type         string `json:"type"`
+	Text         string `json:"text"`
+	TimeCreated  int64  `json:"time_created"`
+}
+
+// SearchMessages searches flattened message text. Queries shorter than 3 runes
+// use LIKE (FTS5 trigram cannot match them); longer queries use FTS5 MATCH with
+// the query quoted as a phrase.
+func (ix *Index) SearchMessages(q string, f SessionFilter) ([]MessageHit, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	var join, match string
+	var args []any
+	if len([]rune(q)) < 3 {
+		match = `m.text LIKE '%' || ? || '%'`
+		args = append(args, q)
+	} else {
+		join = `JOIN messages_fts ON messages_fts.rowid = m.rowid`
+		match = `messages_fts MATCH ?`
+		args = append(args, `"`+strings.ReplaceAll(q, `"`, `""`)+`"`)
+	}
+
+	var where []string
+	if f.MachineID != "" {
+		where = append(where, "m.machine_id = ?")
+		args = append(args, f.MachineID)
+	}
+	if f.ProjectID != "" {
+		where = append(where, "s.project_id = ?")
+		args = append(args, f.ProjectID)
+	}
+	if f.From > 0 {
+		where = append(where, "s.time_updated >= ?")
+		args = append(args, f.From)
+	}
+	if f.To > 0 {
+		where = append(where, "s.time_updated <= ?")
+		args = append(args, f.To)
+	}
+
+	query := `SELECT m.machine_id, m.session_id, COALESCE(s.title, ''), m.message_id, m.type, m.text,
+		COALESCE(m.time_created, 0)
+		FROM messages m
+		` + join + `
+		LEFT JOIN sessions s ON s.machine_id = m.machine_id AND s.session_id = m.session_id
+		WHERE ` + match
+	if len(where) > 0 {
+		query += " AND " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY COALESCE(m.time_created, 0) DESC, m.rowid DESC LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
+
+	rows, err := ix.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search messages: %w", err)
+	}
+	defer rows.Close()
+
+	hits := []MessageHit{}
+	for rows.Next() {
+		var h MessageHit
+		if err := rows.Scan(
+			&h.MachineID, &h.SessionID, &h.SessionTitle, &h.MessageID,
+			&h.Type, &h.Text, &h.TimeCreated,
+		); err != nil {
+			return nil, fmt.Errorf("scan message hit: %w", err)
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate message hits: %w", err)
+	}
+	return hits, nil
+}
+
+// StatRow is one grouped statistics row.
+type StatRow struct {
+	Key              string  `json:"key"`
+	Sessions         int64   `json:"sessions"`
+	Messages         int64   `json:"messages"`
+	Cost             float64 `json:"cost"`
+	TokensInput      int64   `json:"tokens_input"`
+	TokensOutput     int64   `json:"tokens_output"`
+	TokensReasoning  int64   `json:"tokens_reasoning"`
+	TokensCacheRead  int64   `json:"tokens_cache_read"`
+	TokensCacheWrite int64   `json:"tokens_cache_write"`
+}
+
+// Stats aggregates sessions grouped by machine, project, or model, optionally
+// restricted to sessions with time_updated in [from, to] (zero = unbounded).
+func (ix *Index) Stats(from, to int64, groupBy string) ([]StatRow, error) {
+	var keyExpr string
+	switch groupBy {
+	case "machine":
+		keyExpr = "machine_id"
+	case "project":
+		keyExpr = "COALESCE(project_id, '')"
+	case "model":
+		keyExpr = "COALESCE(model_id, '')"
+	default:
+		return nil, fmt.Errorf("invalid group_by %q: must be machine, project, or model", groupBy)
+	}
+
+	var where []string
+	var args []any
+	if from > 0 {
+		where = append(where, "time_updated >= ?")
+		args = append(args, from)
+	}
+	if to > 0 {
+		where = append(where, "time_updated <= ?")
+		args = append(args, to)
+	}
+
+	query := `SELECT ` + keyExpr + ` AS key,
+		COUNT(*),
+		COALESCE(SUM(message_count), 0),
+		COALESCE(SUM(cost), 0),
+		COALESCE(SUM(tokens_input), 0),
+		COALESCE(SUM(tokens_output), 0),
+		COALESCE(SUM(tokens_reasoning), 0),
+		COALESCE(SUM(tokens_cache_read), 0),
+		COALESCE(SUM(tokens_cache_write), 0)
+		FROM sessions`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " GROUP BY key ORDER BY key"
+
+	rows, err := ix.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("aggregate stats: %w", err)
+	}
+	defer rows.Close()
+
+	stats := []StatRow{}
+	for rows.Next() {
+		var r StatRow
+		if err := rows.Scan(
+			&r.Key, &r.Sessions, &r.Messages, &r.Cost,
+			&r.TokensInput, &r.TokensOutput, &r.TokensReasoning,
+			&r.TokensCacheRead, &r.TokensCacheWrite,
+		); err != nil {
+			return nil, fmt.Errorf("scan stat row: %w", err)
+		}
+		stats = append(stats, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stat rows: %w", err)
+	}
+	return stats, nil
+}
+
+// Reset drops all rows from every index table, leaving the schema intact.
+func (ix *Index) Reset() error {
+	tx, err := ix.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin reset transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(
+		`INSERT INTO messages_fts(messages_fts, rowid, text)
+		 SELECT 'delete', rowid, text FROM messages`,
+	); err != nil {
+		return fmt.Errorf("clear fts index: %w", err)
+	}
+	for _, stmt := range []string{
+		`DELETE FROM messages`,
+		`DELETE FROM tool_calls`,
+		`DELETE FROM sessions`,
+		`DELETE FROM session_versions`,
+		`DELETE FROM objects`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("reset index: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit reset: %w", err)
+	}
+	return nil
+}
