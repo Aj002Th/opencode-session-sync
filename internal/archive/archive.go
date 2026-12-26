@@ -1,0 +1,261 @@
+// Package archive stores OpenCode session exports in a content-addressed
+// object directory and an append-only manifest.
+package archive
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/Aj002Th/opencode-session-sync/internal/transfer"
+)
+
+// Record is one line in manifest.jsonl describing an ingested export.
+type Record struct {
+	Hash           string `json:"hash"`
+	SessionID      string `json:"session_id"`
+	MachineID      string `json:"machine_id"`
+	Hostname       string `json:"hostname"`
+	ProjectID      string `json:"project_id"`
+	Directory      string `json:"directory"`
+	SessionUpdated int64  `json:"session_updated"`
+	ExportedAt     int64  `json:"exported_at"`
+	Source         string `json:"source"`
+	AgentVersion   string `json:"agent_version"`
+}
+
+// Repo is an archive repository rooted at a data directory.
+type Repo struct {
+	root string
+}
+
+// Per-manifest mutexes serialize read/check/append across goroutines in this
+// process, including when multiple Repo values point at the same directory.
+var manifestLocks sync.Map // map[string]*sync.Mutex
+
+func lockFor(path string) *sync.Mutex {
+	mu, _ := manifestLocks.LoadOrStore(path, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+// Open opens or initializes the archive at root, creating objects/ and an
+// empty manifest.jsonl when absent.
+func Open(root string) (*Repo, error) {
+	if root == "" {
+		return nil, fmt.Errorf("archive root must not be empty")
+	}
+	root = filepath.Clean(root)
+	if err := os.MkdirAll(filepath.Join(root, "objects"), 0o755); err != nil {
+		return nil, fmt.Errorf("create archive objects directory: %w", err)
+	}
+	f, err := os.OpenFile(filepath.Join(root, "manifest.jsonl"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open manifest: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("close manifest: %w", err)
+	}
+	return &Repo{root: root}, nil
+}
+
+func (r *Repo) manifestPath() string {
+	return filepath.Join(r.root, "manifest.jsonl")
+}
+
+func (r *Repo) objectPath(hash string) string {
+	return filepath.Join(r.root, "objects", hash[:2], hash+".json")
+}
+
+func validHash(hash string) bool {
+	if len(hash) != sha256.Size*2 {
+		return false
+	}
+	for _, c := range hash {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func hashBytes(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// Ingest validates raw, stores it in objects/ if absent, and appends a manifest
+// record unless (machine_id, hash) is already present.
+func (r *Repo) Ingest(rec Record, raw []byte) (hash string, duplicate bool, err error) {
+	if _, err := transfer.Parse(raw); err != nil {
+		return "", false, err
+	}
+	hash = hashBytes(raw)
+
+	mu := lockFor(r.manifestPath())
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := r.writeObject(hash, raw); err != nil {
+		return "", false, err
+	}
+
+	records, err := r.readRecords()
+	if err != nil {
+		return "", false, err
+	}
+	for _, existing := range records {
+		if existing.MachineID == rec.MachineID && existing.Hash == hash {
+			return hash, true, nil
+		}
+	}
+
+	rec.Hash = hash
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return "", false, fmt.Errorf("marshal manifest record: %w", err)
+	}
+	line = append(line, '\n')
+
+	f, err := os.OpenFile(r.manifestPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "", false, fmt.Errorf("open manifest for append: %w", err)
+	}
+	if _, err := f.Write(line); err != nil {
+		f.Close()
+		return "", false, fmt.Errorf("append manifest: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return "", false, fmt.Errorf("sync manifest: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return "", false, fmt.Errorf("close manifest: %w", err)
+	}
+	return hash, false, nil
+}
+
+// writeObject stores raw at its content-addressed path if that file is absent.
+// The caller must hold the manifest lock.
+func (r *Repo) writeObject(hash string, raw []byte) error {
+	path := r.objectPath(hash)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat object %s: %w", hash, err)
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create object directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp object: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp object: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temp object: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("close temp object: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("rename object into place: %w", err)
+	}
+	return nil
+}
+
+// Get returns the archived bytes for hash.
+func (r *Repo) Get(hash string) ([]byte, error) {
+	if !validHash(hash) {
+		return nil, fmt.Errorf("invalid object hash %q", hash)
+	}
+	data, err := os.ReadFile(r.objectPath(hash))
+	if err != nil {
+		return nil, fmt.Errorf("read object %s: %w", hash, err)
+	}
+	return data, nil
+}
+
+// Has reports whether an object file exists for hash.
+func (r *Repo) Has(hash string) bool {
+	if !validHash(hash) {
+		return false
+	}
+	info, err := os.Stat(r.objectPath(hash))
+	return err == nil && !info.IsDir()
+}
+
+// Records returns all manifest records in append order.
+func (r *Repo) Records() ([]Record, error) {
+	mu := lockFor(r.manifestPath())
+	mu.Lock()
+	defer mu.Unlock()
+	return r.readRecords()
+}
+
+func (r *Repo) readRecords() ([]Record, error) {
+	data, err := os.ReadFile(r.manifestPath())
+	if err != nil {
+		return nil, fmt.Errorf("read manifest: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	lines := bytes.Split(data, []byte("\n"))
+	if len(lines[len(lines)-1]) == 0 {
+		lines = lines[:len(lines)-1]
+	}
+	records := make([]Record, 0, len(lines))
+	for i, line := range lines {
+		var rec Record
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return nil, fmt.Errorf("manifest line %d: %w", i+1, err)
+		}
+		records = append(records, rec)
+	}
+	return records, nil
+}
+
+// Verify checks that every manifest record's object exists and hashes to the
+// recorded value.
+func (r *Repo) Verify() error {
+	records, err := r.Records()
+	if err != nil {
+		return err
+	}
+	checked := make(map[string]bool)
+	for i, rec := range records {
+		if !validHash(rec.Hash) {
+			return fmt.Errorf("manifest line %d: invalid object hash %q", i+1, rec.Hash)
+		}
+		if checked[rec.Hash] {
+			continue
+		}
+		raw, err := os.ReadFile(r.objectPath(rec.Hash))
+		if err != nil {
+			return fmt.Errorf("manifest line %d: object %s missing: %w", i+1, rec.Hash, err)
+		}
+		if got := hashBytes(raw); got != rec.Hash {
+			return fmt.Errorf("manifest line %d: object %s corrupt (sha256 %s)", i+1, rec.Hash, got)
+		}
+		checked[rec.Hash] = true
+	}
+	return nil
+}

@@ -1,0 +1,330 @@
+package archive
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func validRaw(sessionID, text string) []byte {
+	return []byte(`{
+		"info": {
+			"id": "` + sessionID + `",
+			"projectID": "proj_1",
+			"location": {"directory": "/tmp/proj"},
+			"time": {"created": 1000, "updated": 2000}
+		},
+		"messages": [
+			{"id": "msg_1", "type": "user", "time": {"created": 1100}, "text": "` + text + `"}
+		]
+	}`)
+}
+
+func sha256Hex(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func newTestRepo(t *testing.T) *Repo {
+	t.Helper()
+	repo, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	return repo
+}
+
+func objectFiles(t *testing.T, repo *Repo) []string {
+	t.Helper()
+	var files []string
+	err := filepath.Walk(filepath.Join(repo.root, "objects"), func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk objects: %v", err)
+	}
+	return files
+}
+
+func TestIngestPreservesBytes(t *testing.T) {
+	repo := newTestRepo(t)
+
+	// Deliberately unusual key order and whitespace must survive untouched.
+	raw := []byte("{\n  \"messages\" : [ {\"text\":\"hello\", \"type\":\"user\", \"id\":\"msg_1\"} ],\n\t\"info\": {\"time\":{\"updated\":2000,\"created\":1000}, \"location\":{\"directory\":\"/tmp/proj\"}, \"projectID\":\"proj_1\", \"id\":\"ses_1\"}\n}\n")
+	rec := Record{
+		SessionID:      "ses_1",
+		MachineID:      "machine-a",
+		Hostname:       "host-a",
+		ProjectID:      "proj_1",
+		Directory:      "/tmp/proj",
+		SessionUpdated: 2000,
+		ExportedAt:     1234567890,
+		Source:         "push",
+		AgentVersion:   "0.0.1",
+	}
+
+	hash, duplicate, err := repo.Ingest(rec, raw)
+	if err != nil {
+		t.Fatalf("Ingest() error = %v", err)
+	}
+	if duplicate {
+		t.Error("Ingest() duplicate = true, want false")
+	}
+	wantHash := sha256Hex(raw)
+	if hash != wantHash {
+		t.Errorf("Ingest() hash = %q, want %q", hash, wantHash)
+	}
+	if _, err := os.Stat(filepath.Join(repo.root, "objects", wantHash[:2], wantHash+".json")); err != nil {
+		t.Errorf("object file missing: %v", err)
+	}
+
+	got, err := repo.Get(hash)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Errorf("Get() bytes differ from raw:\ngot:  %q\nwant: %q", got, raw)
+	}
+	if !repo.Has(hash) {
+		t.Error("Has(hash) = false, want true")
+	}
+
+	records, err := repo.Records()
+	if err != nil {
+		t.Fatalf("Records() error = %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("len(Records()) = %d, want 1", len(records))
+	}
+	wantRec := rec
+	wantRec.Hash = wantHash
+	if records[0] != wantRec {
+		t.Errorf("record = %+v, want %+v", records[0], wantRec)
+	}
+}
+
+func TestIngestMalformedWritesNothing(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "not json", raw: []byte(`not json`)},
+		{name: "missing location directory", raw: []byte(`{"info":{"id":"ses_1","projectID":"proj_1","time":{"updated":2000}},"messages":[]}`)},
+		{name: "messages not array", raw: []byte(`{"info":{"id":"ses_1","projectID":"proj_1","location":{"directory":"/tmp/proj"},"time":{"updated":2000}},"messages":{}}`)},
+		{name: "missing messages", raw: []byte(`{"info":{"id":"ses_1","projectID":"proj_1","location":{"directory":"/tmp/proj"},"time":{"updated":2000}}}`)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newTestRepo(t)
+			_, _, err := repo.Ingest(Record{SessionID: "ses_1", MachineID: "machine-a"}, tt.raw)
+			if err == nil {
+				t.Fatal("Ingest() error = nil, want error")
+			}
+			if files := objectFiles(t, repo); len(files) != 0 {
+				t.Errorf("objects written on malformed input: %v", files)
+			}
+			info, statErr := os.Stat(filepath.Join(repo.root, "manifest.jsonl"))
+			if statErr != nil {
+				t.Fatalf("stat manifest.jsonl: %v", statErr)
+			}
+			if info.Size() != 0 {
+				t.Errorf("manifest.jsonl size = %d, want 0", info.Size())
+			}
+		})
+	}
+}
+
+func TestIngestDuplicateSameMachineHash(t *testing.T) {
+	repo := newTestRepo(t)
+	raw := validRaw("ses_1", "hello")
+	rec := Record{SessionID: "ses_1", MachineID: "machine-a", Hostname: "host-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull", AgentVersion: "0.0.1"}
+
+	hash1, dup1, err := repo.Ingest(rec, raw)
+	if err != nil {
+		t.Fatalf("first Ingest() error = %v", err)
+	}
+	if dup1 {
+		t.Error("first Ingest() duplicate = true, want false")
+	}
+	hash2, dup2, err := repo.Ingest(rec, raw)
+	if err != nil {
+		t.Fatalf("second Ingest() error = %v", err)
+	}
+	if !dup2 {
+		t.Error("second Ingest() duplicate = false, want true")
+	}
+	if hash1 != hash2 {
+		t.Errorf("hashes differ: %q != %q", hash1, hash2)
+	}
+	records, err := repo.Records()
+	if err != nil {
+		t.Fatalf("Records() error = %v", err)
+	}
+	if len(records) != 1 {
+		t.Errorf("len(Records()) = %d, want 1", len(records))
+	}
+
+	// Same raw content from a different machine is a distinct record but shares
+	// the single content-addressed object.
+	rec2 := rec
+	rec2.MachineID = "machine-b"
+	hash3, dup3, err := repo.Ingest(rec2, raw)
+	if err != nil {
+		t.Fatalf("third Ingest() error = %v", err)
+	}
+	if dup3 {
+		t.Error("different-machine Ingest() duplicate = true, want false")
+	}
+	if hash3 != hash1 {
+		t.Errorf("hash = %q, want %q", hash3, hash1)
+	}
+	records, err = repo.Records()
+	if err != nil {
+		t.Fatalf("Records() error = %v", err)
+	}
+	if len(records) != 2 {
+		t.Errorf("len(Records()) = %d, want 2", len(records))
+	}
+	if files := objectFiles(t, repo); len(files) != 1 {
+		t.Errorf("len(object files) = %d, want 1", len(files))
+	}
+}
+
+func TestIngestConcurrentDuplicate(t *testing.T) {
+	repo := newTestRepo(t)
+	raw := validRaw("ses_1", "concurrent")
+	rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "push"}
+
+	const n = 8
+	var wg sync.WaitGroup
+	hashes := make([]string, n)
+	dups := make([]bool, n)
+	errs := make([]error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			hashes[i], dups[i], errs[i] = repo.Ingest(rec, raw)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	wantHash := sha256Hex(raw)
+	nonDup := 0
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Errorf("goroutine %d Ingest() error = %v", i, errs[i])
+		}
+		if hashes[i] != wantHash {
+			t.Errorf("goroutine %d hash = %q, want %q", i, hashes[i], wantHash)
+		}
+		if !dups[i] {
+			nonDup++
+		}
+	}
+	if nonDup != 1 {
+		t.Errorf("non-duplicate ingests = %d, want 1", nonDup)
+	}
+
+	data, err := os.ReadFile(filepath.Join(repo.root, "manifest.jsonl"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != 1 {
+		t.Errorf("manifest lines = %d, want 1", len(lines))
+	}
+	if files := objectFiles(t, repo); len(files) != 1 {
+		t.Errorf("len(object files) = %d, want 1", len(files))
+	}
+}
+
+func TestVerifyDetectsCorruption(t *testing.T) {
+	repo := newTestRepo(t)
+	raw := validRaw("ses_1", "verify me")
+	rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+	hash, _, err := repo.Ingest(rec, raw)
+	if err != nil {
+		t.Fatalf("Ingest() error = %v", err)
+	}
+	if err := repo.Verify(); err != nil {
+		t.Fatalf("Verify() before corruption error = %v", err)
+	}
+
+	objectPath := filepath.Join(repo.root, "objects", hash[:2], hash+".json")
+	tampered := bytes.Replace(raw, []byte("verify me"), []byte("tampered!"), 1)
+	if err := os.WriteFile(objectPath, tampered, 0o644); err != nil {
+		t.Fatalf("overwrite object: %v", err)
+	}
+	if err := repo.Verify(); err == nil {
+		t.Fatal("Verify() after corruption error = nil, want error")
+	}
+}
+
+func TestIngestLargeDocument(t *testing.T) {
+	repo := newTestRepo(t)
+
+	var b strings.Builder
+	b.WriteString(`{"info":{"id":"ses_large","projectID":"proj_1","location":{"directory":"/tmp/proj"},"time":{"created":1000,"updated":2000}},"messages":[`)
+	chunk := strings.Repeat("large-payload-0123456789", 1024) // ~25 KB
+	const count = 100                                         // ~2.5 MB
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"id":"msg_`)
+		b.WriteString(string(rune('a' + i%26)))
+		b.WriteString(`","type":"user","text":"`)
+		b.WriteString(chunk)
+		b.WriteString(`"}`)
+	}
+	b.WriteString(`]}`)
+	raw := []byte(b.String())
+	if len(raw) < 2*1024*1024 {
+		t.Fatalf("test document is %d bytes, want >2MB", len(raw))
+	}
+
+	rec := Record{SessionID: "ses_large", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "push"}
+	hash, dup, err := repo.Ingest(rec, raw)
+	if err != nil {
+		t.Fatalf("Ingest() error = %v", err)
+	}
+	if dup {
+		t.Error("Ingest() duplicate = true, want false")
+	}
+	got, err := repo.Get(hash)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if len(got) != len(raw) || !bytes.Equal(got, raw) {
+		t.Errorf("round-trip mismatch: got %d bytes, want %d bytes", len(got), len(raw))
+	}
+	if err := repo.Verify(); err != nil {
+		t.Errorf("Verify() error = %v", err)
+	}
+
+	// Sanity-check that the record line is valid JSON.
+	data, err := os.ReadFile(filepath.Join(repo.root, "manifest.jsonl"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(data), &line); err != nil {
+		t.Fatalf("manifest line invalid JSON: %v", err)
+	}
+}
