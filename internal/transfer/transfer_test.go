@@ -311,3 +311,82 @@ func TestTokensCacheShape(t *testing.T) {
 		t.Errorf("tokens = %+v, want %+v", tokens, want)
 	}
 }
+
+func TestParseAllowsZeroTimeUpdatedWhenPresent(t *testing.T) {
+	raw := []byte(`{"info":{"id":"ses_zero","projectID":"proj_1","location":{"directory":"/tmp/proj"},"time":{"created":0,"updated":0}},"messages":[]}`)
+	doc, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse() epoch-zero updated error = %v, want nil", err)
+	}
+	if doc.Info.Time.Updated != 0 {
+		t.Errorf("Time.Updated = %d, want 0", doc.Info.Time.Updated)
+	}
+
+	// Missing updated is still rejected (also covered by TestParseRejectsMissingFields).
+	missing := []byte(`{"info":{"id":"ses_missing","projectID":"proj_1","location":{"directory":"/tmp/proj"},"time":{"created":0}},"messages":[]}`)
+	if _, err := Parse(missing); err == nil || !strings.Contains(err.Error(), "info.time.updated") {
+		t.Errorf("Parse() missing updated error = %v, want missing info.time.updated", err)
+	}
+	// Explicit null is not a present numeric timestamp.
+	nullUpdated := []byte(`{"info":{"id":"ses_null","projectID":"proj_1","location":{"directory":"/tmp/proj"},"time":{"updated":null}},"messages":[]}`)
+	if _, err := Parse(nullUpdated); err == nil || !strings.Contains(err.Error(), "info.time.updated") {
+		t.Errorf("Parse() null updated error = %v, want missing info.time.updated", err)
+	}
+	// Negative timestamps are still invalid.
+	negative := []byte(`{"info":{"id":"ses_neg","projectID":"proj_1","location":{"directory":"/tmp/proj"},"time":{"updated":-1}},"messages":[]}`)
+	if _, err := Parse(negative); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Errorf("Parse() negative updated error = %v, want negative error", err)
+	}
+}
+
+func TestAssistantPartsJoinedWithNewlineAndPartCounts(t *testing.T) {
+	raw := []byte(`{
+		"info": {
+			"id": "ses_join",
+			"projectID": "proj_1",
+			"location": {"directory": "/tmp/proj"},
+			"time": {"created": 1000, "updated": 2000}
+		},
+		"messages": [
+			{
+				"id": "msg_assistant",
+				"type": "assistant",
+				"content": [
+					{"type": "text", "text": "first line"},
+					{"type": "text", "text": "second line"},
+					{"type": "tool", "name": "shell", "state": {"status": "completed", "input": {"cmd": "ls"}}}
+				]
+			},
+			{"id": "msg_user", "type": "user", "text": "plain"},
+			{"id": "msg_empty_parts", "type": "assistant", "content": []}
+		]
+	}`)
+	doc, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	messages, _ := doc.Flatten()
+	if len(messages) != 3 {
+		t.Fatalf("len(messages) = %d, want 3", len(messages))
+	}
+	wantText := "first line\nsecond line\n[tool shell] {\"cmd\":\"ls\"}"
+	if messages[0].Text != wantText {
+		t.Errorf("assistant text = %q, want newline-joined %q", messages[0].Text, wantText)
+	}
+	wantParts := []int{3, 1, 0}
+	for i, want := range wantParts {
+		if messages[i].PartCount != want {
+			t.Errorf("messages[%d].PartCount = %d, want %d", i, messages[i].PartCount, want)
+		}
+	}
+	// A message with content array counts its parts; a message without one counts 1.
+	rawNoContent := []byte(`{"info":{"id":"ses_pc","projectID":"p","location":{"directory":"/d"},"time":{"updated":0}},"messages":[{"id":"m1","type":"user","text":"hi"}]}`)
+	doc, err = Parse(rawNoContent)
+	if err != nil {
+		t.Fatalf("Parse() no-content error = %v", err)
+	}
+	messages, _ = doc.Flatten()
+	if len(messages) != 1 || messages[0].PartCount != 1 {
+		t.Errorf("no-content message PartCount = %+v, want 1", messages)
+	}
+}

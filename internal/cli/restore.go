@@ -32,7 +32,8 @@ func newRestoreCmd(opts *options, stdout, stderr io.Writer) *cobra.Command {
 			}
 
 			ctx := cmd.Context()
-			raw, hash, summary, err := client.RawSession(ctx, sessionID, from)
+			fromRef := strings.TrimSpace(from)
+			raw, hash, summary, err := client.RawSession(ctx, sessionID, fromRef)
 			if err != nil {
 				return fmt.Errorf("fetch archived session %s: %w", sessionID, err)
 			}
@@ -42,8 +43,8 @@ func newRestoreCmd(opts *options, stdout, stderr io.Writer) *cobra.Command {
 			}
 
 			effectiveLocation := doc.Info.Location.Directory
-			if location != "" {
-				effectiveLocation = location
+			if trimmedLocation := strings.TrimSpace(location); trimmedLocation != "" {
+				effectiveLocation = trimmedLocation
 			}
 
 			oc, err := opencodeForRestore(toTarget, password, serviceJSON)
@@ -51,9 +52,11 @@ func newRestoreCmd(opts *options, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			machine := strings.TrimSpace(from)
+			// Prefer the canonical machine_id from the server summary; fall
+			// back to the --from reference only when the summary lacks it.
+			machine := strings.TrimSpace(summary.MachineID)
 			if machine == "" {
-				machine = summary.MachineID
+				machine = fromRef
 			}
 
 			imported, importErr := oc.Import(ctx, json.RawMessage(raw), effectiveLocation)
@@ -65,8 +68,9 @@ func newRestoreCmd(opts *options, stdout, stderr io.Writer) *cobra.Command {
 					ToTarget:  toTarget,
 					Result:    "error: " + importErr.Error(),
 				}
-				// Audit is best effort; the import error is the important one.
-				_ = client.RecordRestore(ctx, audit)
+				if err := client.RecordRestore(ctx, audit); err != nil {
+					fmt.Fprintf(stderr, "warning: record restore audit failed: %v\n", err)
+				}
 				restoreErr := fmt.Errorf("restore session %s to %s: %w", sessionID, toTarget, importErr)
 				if parentID := strings.TrimSpace(doc.Info.ParentID); parentID != "" {
 					restoreErr = fmt.Errorf("%w\nhint: parent session %q must be restored first", restoreErr, parentID)

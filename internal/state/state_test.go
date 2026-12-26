@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestState(t *testing.T) *State {
@@ -758,5 +760,121 @@ func TestOpenSchemaPragmasAndReopen(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("restores count after reopen = %d, want 1", count)
+	}
+}
+
+func TestSentinelErrorsForDuplicateNotFoundAmbiguous(t *testing.T) {
+	st := newTestState(t)
+	m1, err := st.AddMachine("dup-box", "push")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if _, err := st.AddMachine("DUP-BOX", "push"); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("AddMachine(duplicate) error = %v, want ErrDuplicate", err)
+	}
+	if _, err := st.GetMachine("missing-id"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetMachine(missing) error = %v, want ErrNotFound", err)
+	}
+	if _, err := st.ResolveMachine("missing-ref"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ResolveMachine(missing) error = %v, want ErrNotFound", err)
+	}
+	insertMachineRow(t, st, "ambig-1111", "ambig-a", "shared-host", "pull", 10, nil)
+	insertMachineRow(t, st, "ambig-2222", "ambig-b", "shared-host", "pull", 11, nil)
+	if _, err := st.ResolveMachine("shared-host"); !errors.Is(err, ErrAmbiguous) {
+		t.Errorf("ResolveMachine(ambiguous hostname) error = %v, want ErrAmbiguous", err)
+	}
+	m2, err := st.AddMachine("other-box", "push")
+	if err != nil {
+		t.Fatalf("AddMachine(other) error = %v", err)
+	}
+	if err := st.RenameMachine(m2.MachineID, "dup-box"); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("RenameMachine(duplicate) error = %v, want ErrDuplicate", err)
+	}
+	if err := st.RenameMachine(m1.MachineID, "dup-box"); err != nil {
+		t.Errorf("RenameMachine(same name) error = %v, want nil", err)
+	}
+	if _, err := st.PullTargetMachine("no-binding"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("PullTargetMachine(unbound) error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestResolveMachineActiveShadowsArchivedAndArchivedOnlyResolves(t *testing.T) {
+	st := newTestState(t)
+	old, err := st.AddMachine("reused-name", "push")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if err := st.ArchiveMachine(old.MachineID); err != nil {
+		t.Fatalf("ArchiveMachine() error = %v", err)
+	}
+	// With only the archived match, a name/prefix still resolves it.
+	got, err := st.ResolveMachine("reused-name")
+	if err != nil {
+		t.Fatalf("ResolveMachine(archived-only) error = %v", err)
+	}
+	if got.MachineID != old.MachineID || got.ArchivedAt == nil {
+		t.Errorf("ResolveMachine(archived-only) = %+v, want archived %s", got, old.MachineID)
+	}
+	got, err = st.ResolveMachine(old.MachineID[:8])
+	if err != nil || got.MachineID != old.MachineID {
+		t.Errorf("ResolveMachine(archived id prefix) = %+v, %v; want archived %s", got, err, old.MachineID)
+	}
+
+	// Once the name is reused by an active machine, active intentionally wins.
+	active, err := st.AddMachine("reused-name", "push")
+	if err != nil {
+		t.Fatalf("AddMachine(reused name) error = %v", err)
+	}
+	got, err = st.ResolveMachine("reused-name")
+	if err != nil {
+		t.Fatalf("ResolveMachine(active shadow) error = %v", err)
+	}
+	if got.MachineID != active.MachineID || got.ArchivedAt != nil {
+		t.Errorf("ResolveMachine(active shadow) = %+v, want active %s", got, active.MachineID)
+	}
+	// Exact machine_id still reaches the archived row.
+	got, err = st.ResolveMachine(old.MachineID)
+	if err != nil || got.MachineID != old.MachineID || got.ArchivedAt == nil {
+		t.Errorf("ResolveMachine(archived exact id) = %+v, %v; want archived %s", got, err, old.MachineID)
+	}
+}
+
+func TestRevokeTokenAtomicPreservesTimestampAndRecordCheckMissing(t *testing.T) {
+	st := newTestState(t)
+	m, err := st.AddMachine("atomic-box", "push")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if err := st.RecordMachineCheck("missing-machine", "", "", true, "", 100); !errors.Is(err, ErrNotFound) {
+		t.Errorf("RecordMachineCheck(unknown success) error = %v, want ErrNotFound", err)
+	}
+	if err := st.RecordMachineCheck("missing-machine", "", "", false, "x", 100); !errors.Is(err, ErrNotFound) {
+		t.Errorf("RecordMachineCheck(unknown failure) error = %v, want ErrNotFound", err)
+	}
+
+	_, tokenID, err := st.CreateToken(m.MachineID)
+	if err != nil {
+		t.Fatalf("CreateToken() error = %v", err)
+	}
+	if err := st.RevokeToken(tokenID); err != nil {
+		t.Fatalf("RevokeToken() error = %v", err)
+	}
+	var firstRevoked int64
+	if err := st.db.QueryRow(`SELECT revoked_at FROM agent_tokens WHERE token_id = ?`, tokenID).Scan(&firstRevoked); err != nil {
+		t.Fatalf("query revoked_at: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := st.RevokeToken(tokenID); err != nil {
+		t.Fatalf("RevokeToken(second) error = %v", err)
+	}
+	var secondRevoked int64
+	if err := st.db.QueryRow(`SELECT revoked_at FROM agent_tokens WHERE token_id = ?`, tokenID).Scan(&secondRevoked); err != nil {
+		t.Fatalf("query revoked_at second: %v", err)
+	}
+	if secondRevoked != firstRevoked {
+		t.Errorf("second RevokeToken changed revoked_at %d -> %d, want preserved", firstRevoked, secondRevoked)
+	}
+	if err := st.RevokeToken("missing-token"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("RevokeToken(unknown) error = %v, want ErrNotFound", err)
 	}
 }

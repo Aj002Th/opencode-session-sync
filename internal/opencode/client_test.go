@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -406,4 +407,162 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(data)
+}
+
+func TestExportRejectsNullData(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":null}`)
+	}))
+	defer srv.Close()
+	client := New(srv.URL, "pw")
+	if _, err := client.Export(context.Background(), "ses_1"); err == nil {
+		t.Fatal("Export(data:null) succeeded, want error")
+	} else if !strings.Contains(err.Error(), "missing data") {
+		t.Errorf("Export error = %q, want missing data", err)
+	}
+}
+
+func TestImportRejectsNullInfoAndMessages(t *testing.T) {
+	client := New("http://127.0.0.1:1", "pw")
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "null info", raw: `{"info":null,"messages":[]}`, want: "info"},
+		{name: "missing info", raw: `{"messages":[]}`, want: "info"},
+		{name: "null messages", raw: `{"info":{"id":"s"},"messages":null}`, want: "messages"},
+		{name: "missing messages", raw: `{"info":{"id":"s"}}`, want: "messages"},
+		{name: "messages not array", raw: `{"info":{"id":"s"},"messages":{}}`, want: "messages"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := client.Import(context.Background(), json.RawMessage(tc.raw), "")
+			if err == nil {
+				t.Fatalf("Import(%s) succeeded, want error", tc.raw)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Import error = %q, want mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestImportPreservesRawInfoAndMessagesBytes(t *testing.T) {
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		gotBody = append([]byte(nil), body...)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"id":"ses_raw"}}`)
+	}))
+	defer srv.Close()
+
+	rawInfo := `{ "id" : "ses_raw",  "title" : "a < b & c > d", "location" : {"directory":"/orig"} }`
+	rawMessages := `[ { "id" : "m1",  "text" : "<tag> & more" } ]`
+	raw := json.RawMessage(`{"info": ` + rawInfo + `, "messages": ` + rawMessages + `}`)
+	client := New(srv.URL, "pw")
+	if _, err := client.Import(context.Background(), raw, "/new<dir>&x"); err != nil {
+		t.Fatalf("Import() error = %v", err)
+	}
+	if !bytes.Contains(gotBody, []byte(rawInfo)) {
+		t.Errorf("request body did not preserve raw info bytes:\n got: %s\nwant substring: %s", gotBody, rawInfo)
+	}
+	if !bytes.Contains(gotBody, []byte(rawMessages)) {
+		t.Errorf("request body did not preserve raw messages bytes:\n got: %s\nwant substring: %s", gotBody, rawMessages)
+	}
+	if bytes.Contains(gotBody, []byte(`\u003c`)) {
+		t.Errorf("request body HTML-escaped '<': %s", gotBody)
+	}
+	var decoded struct {
+		Info     json.RawMessage `json:"info"`
+		Messages json.RawMessage `json:"messages"`
+		Location *struct {
+			Directory string `json:"directory"`
+		} `json:"location"`
+	}
+	if err := json.Unmarshal(gotBody, &decoded); err != nil {
+		t.Fatalf("request body is not valid JSON: %v\n%s", err, gotBody)
+	}
+	if decoded.Location == nil || decoded.Location.Directory != "/new<dir>&x" {
+		t.Errorf("location = %+v, want /new<dir>&x", decoded.Location)
+	}
+}
+
+func TestListSessionsEscapesCursorQuery(t *testing.T) {
+	const specialCursor = "a/b+c?d&e=f%20"
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values, ok := r.URL.Query()["cursor"]
+		if len(values) > 1 {
+			t.Errorf("cursor query values = %v, want at most one", values)
+		}
+		cursor := ""
+		if ok && len(values) == 1 {
+			cursor = values[0]
+		}
+		mu.Lock()
+		seen = append(seen, cursor)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if cursor == "" {
+			_, _ = io.WriteString(w, `{"data":[],"cursor":{"next":`+mustJSON(t, specialCursor)+`}}`)
+			return
+		}
+		if cursor != specialCursor {
+			t.Errorf("server decoded cursor = %q, want %q", cursor, specialCursor)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[],"cursor":{"next":null}}`)
+	}))
+	defer srv.Close()
+
+	client := New(srv.URL, "pw")
+	if _, err := client.ListSessions(context.Background()); err != nil {
+		t.Fatalf("ListSessions() error = %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 || seen[0] != "" || seen[1] != specialCursor {
+		t.Errorf("seen cursors = %v, want [\"\" %q]", seen, specialCursor)
+	}
+}
+
+func TestExpandHomeUserAndTilde(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got, err := expandHome("~/sub/file"); err != nil || got != filepath.Join(home, "sub", "file") {
+		t.Errorf("expandHome(~/sub/file) = %q, %v; want %q", got, err, filepath.Join(home, "sub", "file"))
+	}
+	if got, err := expandHome("~"); err != nil || got != home {
+		t.Errorf("expandHome(~) = %q, %v; want %q", got, err, home)
+	}
+	cur, err := user.Current()
+	if err != nil {
+		t.Skipf("user.Current() unavailable: %v", err)
+	}
+	if cur.HomeDir == "" || cur.Username == "" {
+		t.Skip("current user has no home/username")
+	}
+	want := filepath.Join(cur.HomeDir, "docs", "notes.txt")
+	if got, err := expandHome("~" + cur.Username + "/docs/notes.txt"); err != nil || got != want {
+		t.Errorf("expandHome(~%s/docs/notes.txt) = %q, %v; want %q", cur.Username, got, err, want)
+	}
+	if got, err := expandHome("~" + cur.Username); err != nil || got != cur.HomeDir {
+		t.Errorf("expandHome(~%s) = %q, %v; want %q", cur.Username, got, err, cur.HomeDir)
+	}
+	if _, err := expandHome("~definitely-not-a-real-user-xyz/file"); err == nil {
+		t.Error("expandHome(unknown user) succeeded, want clear error")
+	} else if !strings.Contains(err.Error(), "expand home") {
+		t.Errorf("expandHome(unknown user) error = %q, want clear expand home error", err)
+	}
+	if got, err := expandHome("/absolute/path"); err != nil || got != "/absolute/path" {
+		t.Errorf("expandHome(absolute) = %q, %v; want unchanged", got, err)
+	}
 }

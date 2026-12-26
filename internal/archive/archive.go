@@ -101,8 +101,19 @@ func hashBytes(raw []byte) string {
 // Ingest validates raw, stores it in objects/ if absent, and appends a manifest
 // record unless (machine_id, hash) is already present.
 func (r *Repo) Ingest(rec Record, raw []byte) (hash string, duplicate bool, err error) {
-	if _, err := transfer.Parse(raw); err != nil {
+	doc, err := transfer.Parse(raw)
+	if err != nil {
 		return "", false, err
+	}
+	return r.IngestParsed(rec, raw, doc)
+}
+
+// IngestParsed is Ingest for callers that already parsed raw (for example pull
+// validates the export document before writing it). doc must be the result of
+// parsing raw; raw bytes are stored verbatim and hashed as before.
+func (r *Repo) IngestParsed(rec Record, raw []byte, doc *transfer.Document) (hash string, duplicate bool, err error) {
+	if doc == nil {
+		return "", false, fmt.Errorf("parsed document is required")
 	}
 	hash = hashBytes(raw)
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -40,11 +41,10 @@ type Server struct {
 	pullCancel     context.CancelFunc
 	pullWait       func()
 
-	repo    *archive.Repo
-	idx     *index.Index
-	st      *state.State
-	mux     *http.ServeMux
-	httpSrv *http.Server
+	repo *archive.Repo
+	idx  *index.Index
+	st   *state.State
+	mux  *http.ServeMux
 }
 
 type contextKey int
@@ -124,9 +124,56 @@ func (s *Server) Close() error {
 	return firstErr
 }
 
+// apiErrorJSONWriter rewrites the standard library mux's plain-text 404/405
+// responses under /api/ into JSON error envelopes, while leaving handlers that
+// already wrote JSON untouched.
+type apiErrorJSONWriter struct {
+	http.ResponseWriter
+	path        string
+	intercepted bool
+}
+
+func (w *apiErrorJSONWriter) WriteHeader(status int) {
+	if !w.intercepted &&
+		strings.HasPrefix(w.path, "/api/") &&
+		(status == http.StatusNotFound || status == http.StatusMethodNotAllowed) &&
+		!strings.HasPrefix(strings.ToLower(w.Header().Get("Content-Type")), "application/json") {
+		w.intercepted = true
+		msg := "not found"
+		if status == http.StatusMethodNotAllowed {
+			msg = "method not allowed"
+		}
+		body, _ := json.Marshal(errorResponse{Error: msg})
+		body = append(body, '\n')
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Del("Content-Length")
+		w.ResponseWriter.WriteHeader(status)
+		_, _ = w.ResponseWriter.Write(body)
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *apiErrorJSONWriter) Write(p []byte) (int, error) {
+	if w.intercepted {
+		return len(p), nil
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *apiErrorJSONWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // Handler returns the server's HTTP handler.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			s.mux.ServeHTTP(&apiErrorJSONWriter{ResponseWriter: w, path: r.URL.Path}, r)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) routes() {
@@ -231,7 +278,6 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
-	s.httpSrv = srv
 	errCh := make(chan error, 1)
 	go func() {
 		err := srv.Serve(ln)

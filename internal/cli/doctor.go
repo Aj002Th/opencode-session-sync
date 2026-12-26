@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"time"
@@ -58,17 +59,41 @@ func expandDoctorHome(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
-	if path != "~" && !strings.HasPrefix(path, "~/") {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("locate home directory: %w", err)
+		}
+		if path == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
+	}
+	if !strings.HasPrefix(path, "~") {
 		return path, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("locate home directory: %w", err)
+	rest := strings.TrimPrefix(path, "~")
+	username := rest
+	remainder := ""
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		username = rest[:i]
+		remainder = rest[i+1:]
 	}
-	if path == "~" {
+	var home string
+	if u, err := user.Lookup(username); err == nil && u.HomeDir != "" {
+		home = u.HomeDir
+	} else if cur, curErr := user.Current(); curErr == nil && cur.HomeDir != "" && cur.Username == username {
+		home = cur.HomeDir
+	} else {
+		if err == nil {
+			err = fmt.Errorf("user %q has no home directory", username)
+		}
+		return "", fmt.Errorf("expand home %q: %w", path, err)
+	}
+	if remainder == "" {
 		return home, nil
 	}
-	return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
+	return filepath.Join(home, remainder), nil
 }
 
 func flagChanged(cmd *cobra.Command, name string) bool {

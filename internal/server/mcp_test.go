@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -253,6 +255,28 @@ func TestMCPGetSessionRawRoundTrip(t *testing.T) {
 	if doc.Info.ID != "ses_mcp_raw" || len(doc.Messages) != 2 {
 		t.Errorf("parsed document info.id = %q, messages = %d; want ses_mcp_raw / 2", doc.Info.ID, len(doc.Messages))
 	}
+	// The whole returned document must equal the ingested raw document, not
+	// merely have the same message count.
+	var compactGot, compactWant bytes.Buffer
+	if err := json.Compact(&compactGot, out.Document); err != nil {
+		t.Fatalf("compact returned document: %v", err)
+	}
+	if err := json.Compact(&compactWant, raw); err != nil {
+		t.Fatalf("compact ingested document: %v", err)
+	}
+	if !bytes.Equal(compactGot.Bytes(), compactWant.Bytes()) {
+		t.Errorf("get_session document mismatch:\n got: %s\nwant: %s", compactGot.Bytes(), compactWant.Bytes())
+	}
+	var gotValue, wantValue any
+	if err := json.Unmarshal(out.Document, &gotValue); err != nil {
+		t.Fatalf("decode returned generic document: %v", err)
+	}
+	if err := json.Unmarshal(raw, &wantValue); err != nil {
+		t.Fatalf("decode ingested generic document: %v", err)
+	}
+	if !reflect.DeepEqual(gotValue, wantValue) {
+		t.Errorf("get_session generic document mismatch:\n got: %#v\nwant: %#v", gotValue, wantValue)
+	}
 
 	// Missing session is reported as a tool error with clear text.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -443,5 +467,96 @@ func TestMCPRequiresToken(t *testing.T) {
 				t.Errorf("POST /mcp status = %d, want 401", resp.StatusCode)
 			}
 		})
+	}
+}
+
+func TestMCPAmbiguousGetSessionListsCandidates(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	_, tokA := addMachineWithToken(t, s, "box-a", "push")
+	_, tokB := addMachineWithToken(t, s, "box-b", "push")
+	rawA := makeRawDoc(t, testDoc{
+		SessionID: "ses_shared_mcp", ProjectID: "p1", Title: "from a", Updated: 2000,
+		Messages: []map[string]any{userMessage("m1", "from a", 1900)},
+	})
+	rawB := makeRawDoc(t, testDoc{
+		SessionID: "ses_shared_mcp", ProjectID: "p2", Title: "from b", Updated: 2500,
+		Messages: []map[string]any{userMessage("m1", "from b", 2400)},
+	})
+	mustIngest(t, ts, tokA, "host-a", rawA)
+	mustIngest(t, ts, tokB, "host-b", rawB)
+
+	cs := connectMCP(t, ts.URL+"/mcp", testOpsToken)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_session",
+		Arguments: map[string]any{"session_id": "ses_shared_mcp"},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(get_session ambiguous) protocol error = %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("get_session ambiguous IsError = false, want true; result = %s", mcpResultText(res))
+	}
+	text := mcpResultText(res)
+	for _, want := range []string{"ambiguous", "box-a", "box-b", "machine"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("get_session ambiguous error = %q, want contain %q", text, want)
+		}
+	}
+}
+
+func TestMCPInvalidGroupByReturnsToolError(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	cs := connectMCP(t, ts.URL+"/mcp", testOpsToken)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "session_stats",
+		Arguments: map[string]any{"group_by": "directory"},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(session_stats invalid) protocol error = %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("session_stats invalid group_by IsError = false, want true; result = %s", mcpResultText(res))
+	}
+	if text := mcpResultText(res); !strings.Contains(text, "invalid group_by") {
+		t.Errorf("session_stats invalid group_by error = %q, want mention invalid group_by", text)
+	}
+}
+
+func TestMCPEmptyResultsSerializeAsArrays(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	cs := connectMCP(t, ts.URL+"/mcp", testOpsToken)
+
+	fieldRaw := func(res *mcp.CallToolResult, field string) string {
+		t.Helper()
+		structured := mcpStructuredJSON(t, res)
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(structured, &payload); err != nil {
+			t.Fatalf("decode structured result %s: %v", structured, err)
+		}
+		raw, ok := payload[field]
+		if !ok {
+			t.Fatalf("structured result missing field %q: %s", field, structured)
+		}
+		return string(bytes.TrimSpace(raw))
+	}
+
+	listRes := callMCPTool(t, cs, "list_sessions", map[string]any{})
+	if got := fieldRaw(listRes, "sessions"); got != "[]" {
+		t.Errorf("empty list_sessions sessions = %s, want []", got)
+	}
+	searchRes := callMCPTool(t, cs, "search_messages", map[string]any{"query": "no-such-text-anywhere"})
+	if got := fieldRaw(searchRes, "hits"); got != "[]" {
+		t.Errorf("empty search_messages hits = %s, want []", got)
+	}
+	statsRes := callMCPTool(t, cs, "session_stats", map[string]any{"group_by": "machine"})
+	if got := fieldRaw(statsRes, "rows"); got != "[]" {
+		t.Errorf("empty session_stats rows = %s, want []", got)
 	}
 }

@@ -233,3 +233,48 @@ func TestDefaultHTTPClientTimeout(t *testing.T) {
 		t.Errorf("httpClient() = %p, want custom %p", got, custom)
 	}
 }
+
+func TestDecodeDataRejectsMissingAndNullData(t *testing.T) {
+	bodies := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "missing", body: `{}`, want: "missing data"},
+		{name: "null", body: `{"data":null}`, want: "null"},
+		{name: "wrong type", body: `{"data":{}}`, want: "decode"},
+	}
+	for _, tc := range bodies {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			c := &Client{BaseURL: srv.URL, Token: "tok"}
+			if _, err := c.ListSessions(context.Background(), "", 0); err == nil {
+				t.Fatalf("ListSessions(%s) succeeded, want error", tc.body)
+			} else if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("ListSessions error = %q, want mention %q", err, tc.want)
+			}
+			if _, err := c.Search(context.Background(), "q", ""); err == nil {
+				t.Errorf("Search(%s) succeeded, want error", tc.body)
+			}
+			if _, err := c.Machines(context.Background()); err == nil {
+				t.Errorf("Machines(%s) succeeded, want error", tc.body)
+			}
+		})
+	}
+
+	// Explicit empty array still decodes as an empty slice.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":[]}`)
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, Token: "tok"}
+	items, err := c.ListSessions(context.Background(), "", 0)
+	if err != nil || len(items) != 0 {
+		t.Errorf("ListSessions(data:[]) = %+v, %v; want empty non-error", items, err)
+	}
+}

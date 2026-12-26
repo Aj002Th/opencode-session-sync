@@ -589,3 +589,30 @@ func TestAppendFailureTruncatesManifest(t *testing.T) {
 		t.Errorf("Verify() after retry error = %v", err)
 	}
 }
+
+func TestVerifyDetectsMissingObject(t *testing.T) {
+	repo := newTestRepo(t)
+	raw := validRaw("ses_1", "delete my object")
+	rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+	hash, _, err := repo.Ingest(rec, raw)
+	if err != nil {
+		t.Fatalf("Ingest() error = %v", err)
+	}
+	objectPath := filepath.Join(repo.root, "objects", hash[:2], hash+".json")
+	if err := os.Remove(objectPath); err != nil {
+		t.Fatalf("remove object: %v", err)
+	}
+	if err := repo.Verify(); err == nil {
+		t.Fatal("Verify() with missing object error = nil, want error")
+	} else if !strings.Contains(err.Error(), "missing") || !strings.Contains(err.Error(), hash) {
+		t.Errorf("Verify() error = %q, want missing object %s", err.Error(), hash)
+	}
+}
+
+func TestIngestParsedRejectsNilDocument(t *testing.T) {
+	repo := newTestRepo(t)
+	rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+	if _, _, err := repo.IngestParsed(rec, validRaw("ses_1", "x"), nil); err == nil {
+		t.Error("IngestParsed(nil doc) succeeded, want error")
+	}
+}

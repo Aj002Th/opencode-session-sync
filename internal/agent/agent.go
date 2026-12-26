@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -63,16 +64,52 @@ func (d *durationValue) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-type rawConfig struct {
-	ServerURL           string        `yaml:"server_url"`
-	Token               string        `yaml:"token"`
-	MachineID           string        `yaml:"machine_id"`
-	OpenCodeURL         string        `yaml:"opencode_url"`
-	OpenCodePassword    string        `yaml:"opencode_password"`
-	OpenCodeServiceJSON string        `yaml:"opencode_service_json"`
-	Interval            durationValue `yaml:"interval"`
-	StateFile           string        `yaml:"state_file"`
-	Hostname            string        `yaml:"hostname"`
+// UnmarshalYAML decodes the agent configuration directly into Config fields so
+// there is no second mirror struct to drift out of sync.
+func (c *Config) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("agent config must be a YAML mapping, got %s", value.Tag)
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		node := value.Content[i+1]
+		var err error
+		switch key {
+		case "server_url":
+			err = node.Decode(&c.ServerURL)
+		case "token":
+			err = node.Decode(&c.Token)
+		case "machine_id":
+			err = node.Decode(&c.MachineID)
+		case "opencode_url":
+			err = node.Decode(&c.OpenCodeURL)
+		case "opencode_password":
+			err = node.Decode(&c.OpenCodePassword)
+		case "opencode_service_json":
+			err = node.Decode(&c.OpenCodeServiceJSON)
+		case "interval":
+			var d durationValue
+			if err = node.Decode(&d); err == nil {
+				c.Interval = time.Duration(d)
+			}
+		case "state_file":
+			err = node.Decode(&c.StateFile)
+		case "hostname":
+			err = node.Decode(&c.Hostname)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func defaultStateFile() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("locate home directory: %w", err)
+	}
+	return filepath.Join(home, ".local", "share", "opencode-sync", "agent-state.json"), nil
 }
 
 // LoadConfig reads and parses the agent YAML configuration, applying defaults.
@@ -81,21 +118,12 @@ func LoadConfig(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
-	var raw rawConfig
-	if err := yaml.Unmarshal(data, &raw); err != nil {
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	cfg := Config{
-		ServerURL:           raw.ServerURL,
-		Token:               raw.Token,
-		MachineID:           raw.MachineID,
-		OpenCodeURL:         raw.OpenCodeURL,
-		OpenCodePassword:    raw.OpenCodePassword,
-		OpenCodeServiceJSON: strings.TrimSpace(raw.OpenCodeServiceJSON),
-		Interval:            time.Duration(raw.Interval),
-		StateFile:           strings.TrimSpace(raw.StateFile),
-		Hostname:            raw.Hostname,
-	}
+	cfg.OpenCodeServiceJSON = strings.TrimSpace(cfg.OpenCodeServiceJSON)
+	cfg.StateFile = strings.TrimSpace(cfg.StateFile)
 	if cfg.Interval <= 0 {
 		cfg.Interval = defaultInterval
 	}
@@ -113,11 +141,11 @@ func LoadConfig(path string) (Config, error) {
 		cfg.OpenCodeServiceJSON = expanded
 	}
 	if cfg.StateFile == "" {
-		home, err := os.UserHomeDir()
+		stateFile, err := defaultStateFile()
 		if err != nil {
-			return Config{}, fmt.Errorf("locate home directory: %w", err)
+			return Config{}, err
 		}
-		cfg.StateFile = filepath.Join(home, ".local", "share", "opencode-sync", "agent-state.json")
+		cfg.StateFile = stateFile
 	} else {
 		expanded, err := expandHome(cfg.StateFile)
 		if err != nil {
@@ -129,17 +157,41 @@ func LoadConfig(path string) (Config, error) {
 }
 
 func expandHome(path string) (string, error) {
-	if path != "~" && !strings.HasPrefix(path, "~/") {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("locate home directory: %w", err)
+		}
+		if path == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
+	}
+	if !strings.HasPrefix(path, "~") {
 		return path, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("locate home directory: %w", err)
+	rest := strings.TrimPrefix(path, "~")
+	username := rest
+	remainder := ""
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		username = rest[:i]
+		remainder = rest[i+1:]
 	}
-	if path == "~" {
+	var home string
+	if u, err := user.Lookup(username); err == nil && u.HomeDir != "" {
+		home = u.HomeDir
+	} else if cur, curErr := user.Current(); curErr == nil && cur.HomeDir != "" && cur.Username == username {
+		home = cur.HomeDir
+	} else {
+		if err == nil {
+			err = fmt.Errorf("user %q has no home directory", username)
+		}
+		return "", fmt.Errorf("expand home %q: %w", path, err)
+	}
+	if remainder == "" {
 		return home, nil
 	}
-	return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
+	return filepath.Join(home, remainder), nil
 }
 
 // Agent pushes changed OpenCode sessions to the sync server.
@@ -171,15 +223,20 @@ func New(cfg Config) (*Agent, error) {
 		}
 	}
 	state := make(map[string]int64)
-	if cfg.StateFile != "" {
-		expanded, err := expandHome(cfg.StateFile)
+	if strings.TrimSpace(cfg.StateFile) == "" {
+		defaultPath, err := defaultStateFile()
 		if err != nil {
 			return nil, err
 		}
-		cfg.StateFile = expanded
-		if err := loadStateFile(cfg.StateFile, state); err != nil {
-			return nil, err
-		}
+		cfg.StateFile = defaultPath
+	}
+	expanded, err := expandHome(cfg.StateFile)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StateFile = expanded
+	if err := loadStateFile(cfg.StateFile, state); err != nil {
+		return nil, err
 	}
 	return &Agent{
 		cfg:   cfg,
@@ -210,7 +267,19 @@ func loadStateFile(path string, state map[string]int64) error {
 	return nil
 }
 
+func cloneState(src map[string]int64) map[string]int64 {
+	dst := make(map[string]int64, len(src)+1)
+	for id, updated := range src {
+		dst[id] = updated
+	}
+	return dst
+}
+
 func (a *Agent) saveState() error {
+	return a.saveStateMap(a.state)
+}
+
+func (a *Agent) saveStateMap(state map[string]int64) error {
 	if a.cfg.StateFile == "" {
 		return nil
 	}
@@ -218,7 +287,7 @@ func (a *Agent) saveState() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create agent state directory: %w", err)
 	}
-	data, err := json.MarshalIndent(a.state, "", "  ")
+	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode agent state: %w", err)
 	}
@@ -248,6 +317,14 @@ func (a *Agent) saveState() error {
 	if err := os.Rename(tmpName, a.cfg.StateFile); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("rename temp agent state into place: %w", err)
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open agent state directory: %w", err)
+	}
+	defer dirFile.Close()
+	if err := dirFile.Sync(); err != nil {
+		return fmt.Errorf("sync agent state directory: %w", err)
 	}
 	return nil
 }
@@ -288,20 +365,25 @@ func (a *Agent) reconcileServerState(ctx context.Context) error {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&payload); err != nil {
 		return fmt.Errorf("decode %s response: %w", endpoint, err)
 	}
-	changed := false
+	var next map[string]int64
 	for _, update := range payload.Data {
 		if update.SessionID == "" {
 			continue
 		}
 		if update.SessionUpdated > a.state[update.SessionID] {
-			a.state[update.SessionID] = update.SessionUpdated
-			changed = true
+			if next == nil {
+				next = cloneState(a.state)
+			}
+			if update.SessionUpdated > next[update.SessionID] {
+				next[update.SessionID] = update.SessionUpdated
+			}
 		}
 	}
-	if changed {
-		if err := a.saveState(); err != nil {
+	if next != nil {
+		if err := a.saveStateMap(next); err != nil {
 			return fmt.Errorf("save reconciled agent state: %w", err)
 		}
+		a.state = next
 	}
 	return nil
 }
@@ -319,11 +401,11 @@ func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 	}
 	hostname := ""
 	if info.Hostname != nil && strings.TrimSpace(*info.Hostname) != "" {
-		hostname = *info.Hostname
+		hostname = strings.TrimSpace(*info.Hostname)
 	} else if strings.TrimSpace(a.cfg.Hostname) != "" {
-		hostname = a.cfg.Hostname
+		hostname = strings.TrimSpace(a.cfg.Hostname)
 	} else if h, hostErr := os.Hostname(); hostErr == nil {
-		hostname = h
+		hostname = strings.TrimSpace(h)
 	}
 
 	sessions, err := a.cl.ListSessions(ctx)
@@ -346,11 +428,13 @@ func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 		if err := a.push(ctx, hostname, raw); err != nil {
 			return pushed, fmt.Errorf("push session %s: %w", sess.ID, err)
 		}
-		a.state[sess.ID] = sess.Time.Updated
 		pushed++
-		if err := a.saveState(); err != nil {
+		next := cloneState(a.state)
+		next[sess.ID] = sess.Time.Updated
+		if err := a.saveStateMap(next); err != nil {
 			return pushed, fmt.Errorf("save state after session %s: %w", sess.ID, err)
 		}
+		a.state = next
 	}
 
 	// Sessions remembered in local state but absent from a successful complete
@@ -373,10 +457,12 @@ func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 			}
 			continue
 		}
-		delete(a.state, id)
-		if err := a.saveState(); err != nil {
+		next := cloneState(a.state)
+		delete(next, id)
+		if err := a.saveStateMap(next); err != nil {
 			return pushed, fmt.Errorf("save state after deleting session %s: %w", id, err)
 		}
+		a.state = next
 	}
 	if failedDeletes > 0 {
 		return pushed, fmt.Errorf("%d session deletion(s) failed: %w", failedDeletes, firstDeleteErr)
@@ -415,7 +501,7 @@ func (a *Agent) deleteSession(ctx context.Context, sessionID string) error {
 
 func (a *Agent) push(ctx context.Context, hostname string, raw json.RawMessage) error {
 	endpoint := strings.TrimRight(a.cfg.ServerURL, "/") + "/api/v1/ingest"
-	hostJSON, err := json.Marshal(hostname)
+	hostJSON, err := json.Marshal(strings.TrimSpace(hostname))
 	if err != nil {
 		return fmt.Errorf("encode hostname: %w", err)
 	}

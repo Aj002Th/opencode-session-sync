@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1010,5 +1012,69 @@ func TestApplyMergeMovesDedupesAndKeepsFTS(t *testing.T) {
 func TestOpenRejectsEmptyPath(t *testing.T) {
 	if _, err := Open("  "); err == nil {
 		t.Error("Open(blank) succeeded, want error")
+	}
+}
+
+func TestOpenPathWithSpecialCharacters(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dir with space ? # and %percent")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir special dir: %v", err)
+	}
+	path := filepath.Join(dir, "index ?#.db")
+	ix, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(path with ?/#/space) error = %v", err)
+	}
+	applyDoc(t, ix, "m1", docOptions{
+		SessionID: "ses_special", ProjectID: "p", Updated: 200,
+		Messages: []map[string]any{userMsg("m1", "special path body", 100)},
+	})
+	if n, err := ix.CountSessions(""); err != nil || n != 1 {
+		t.Fatalf("CountSessions() = %d, %v; want 1", n, err)
+	}
+	if err := ix.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("index file not created at exact special path %s: %v", path, err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen special-path index error = %v", err)
+	}
+	defer reopened.Close()
+	if n, err := reopened.CountSessions(""); err != nil || n != 1 {
+		t.Errorf("CountSessions() after reopen = %d, %v; want 1", n, err)
+	}
+}
+
+func TestApplyPartCountsFromFlatMessages(t *testing.T) {
+	ix := openTestIndex(t)
+	rec, _ := applyDoc(t, ix, "m1", docOptions{
+		SessionID: "ses_parts", ProjectID: "p", Updated: 200,
+		Messages: []map[string]any{
+			userMsg("msg_u", "hello", 100),
+			assistantMsg("msg_a", 110, textPart("one"), toolPart("shell", "completed", map[string]any{"cmd": "ls"}, false), textPart("two")),
+			{"id": "msg_c", "type": "compaction", "summary": "compacted", "time": map[string]any{"created": 120}},
+		},
+	})
+	_ = rec
+	var partCount, messageCount int
+	if err := ix.Database().QueryRow(`SELECT part_count, message_count FROM sessions WHERE machine_id = 'm1' AND session_id = 'ses_parts'`).Scan(&partCount, &messageCount); err != nil {
+		t.Fatalf("query session counts: %v", err)
+	}
+	if messageCount != 3 || partCount != 5 {
+		t.Errorf("message_count=%d part_count=%d, want 3 messages / 5 parts (1 + 3 + 1)", messageCount, partCount)
+	}
+	if err := ix.ApplyParsed(rec, []byte(`{}`), nil); err == nil {
+		t.Error("ApplyParsed(nil doc) succeeded, want error")
+	}
+}
+
+func TestStatsInvalidGroupBySentinel(t *testing.T) {
+	ix := openTestIndex(t)
+	_, err := ix.Stats(0, 0, "directory")
+	if !errors.Is(err, ErrInvalidGroupBy) {
+		t.Errorf("Stats(invalid) error = %v, want ErrInvalidGroupBy", err)
 	}
 }

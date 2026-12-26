@@ -994,3 +994,171 @@ func TestRunImmediatelyAndOnIntervalUntilCanceled(t *testing.T) {
 		t.Fatalf("state = %v, want ses_run=2000", state)
 	}
 }
+
+func blockedStateFile(t *testing.T) string {
+	t.Helper()
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	if err := os.WriteFile(blocker, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+	return filepath.Join(blocker, "state.json")
+}
+
+func TestNewDefaultStateFileWhenEmpty(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	oc := newFakeOpenCode(t, nil)
+	oc.addSession(t, "ses_default_state", 1000)
+	sync := newFakeSync(t)
+	cfg := testConfig(t, oc.server.URL, sync.server.URL)
+	cfg.StateFile = ""
+
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() with empty StateFile error = %v", err)
+	}
+	want := filepath.Join(home, ".local", "share", "opencode-sync", "agent-state.json")
+	if a.cfg.StateFile != want {
+		t.Fatalf("StateFile = %q, want default %q", a.cfg.StateFile, want)
+	}
+	if _, err := a.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	state := readStateFile(t, want)
+	if state["ses_default_state"] != 1000 {
+		t.Errorf("default state file = %v, want ses_default_state=1000", state)
+	}
+}
+
+func TestSaveStateFailureDoesNotAdvanceInMemoryState(t *testing.T) {
+	t.Run("push", func(t *testing.T) {
+		oc := newFakeOpenCode(t, nil)
+		oc.addSession(t, "ses_save_fail", 1000)
+		sync := newFakeSync(t)
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		a.cfg.StateFile = blockedStateFile(t)
+		pushed, err := a.RunOnce(context.Background())
+		if err == nil {
+			t.Fatal("RunOnce() error = nil, want save state error")
+		}
+		if !strings.Contains(err.Error(), "save state after session ses_save_fail") {
+			t.Errorf("RunOnce() error = %q, want save state error", err)
+		}
+		if pushed != 1 {
+			t.Errorf("RunOnce() pushed = %d, want 1 (ingest succeeded)", pushed)
+		}
+		if _, ok := a.state["ses_save_fail"]; ok {
+			t.Errorf("in-memory state advanced before successful save: %v", a.state)
+		}
+		if got := len(sync.snapshot()); got != 1 {
+			t.Fatalf("ingest calls = %d, want 1", got)
+		}
+
+		// Once persistence works again the session is retried and then recorded.
+		a.cfg.StateFile = cfg.StateFile
+		pushed, err = a.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("retry RunOnce() error = %v", err)
+		}
+		if pushed != 1 {
+			t.Errorf("retry RunOnce() pushed = %d, want 1", pushed)
+		}
+		if a.state["ses_save_fail"] != 1000 {
+			t.Errorf("in-memory state after retry = %v, want ses_save_fail=1000", a.state)
+		}
+	})
+
+	t.Run("deletion", func(t *testing.T) {
+		oc := newFakeOpenCode(t, nil)
+		sync := newFakeSync(t)
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		a.state = map[string]int64{"ses_deleted_save_fail": 1000}
+		a.cfg.StateFile = blockedStateFile(t)
+		_, err = a.RunOnce(context.Background())
+		if err == nil {
+			t.Fatal("RunOnce() error = nil, want save state error after deletion")
+		}
+		if !strings.Contains(err.Error(), "save state after deleting session ses_deleted_save_fail") {
+			t.Errorf("RunOnce() error = %q, want save state deletion error", err)
+		}
+		if a.state["ses_deleted_save_fail"] != 1000 {
+			t.Errorf("in-memory state removed before successful save: %v", a.state)
+		}
+		a.cfg.StateFile = cfg.StateFile
+		if _, err := a.RunOnce(context.Background()); err != nil {
+			t.Fatalf("retry RunOnce() error = %v", err)
+		}
+		if _, ok := a.state["ses_deleted_save_fail"]; ok {
+			t.Errorf("in-memory state still contains deleted session after successful save: %v", a.state)
+		}
+		if got := sync.snapshotDeletions(); len(got) != 2 {
+			t.Errorf("deletion calls = %v, want 2 retries", got)
+		}
+	})
+
+	t.Run("reconcile", func(t *testing.T) {
+		oc := newFakeOpenCode(t, nil)
+		sync := newFakeSync(t)
+		sync.setServerState(map[string]int64{"ses_server_only": 500})
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		a.cfg.StateFile = blockedStateFile(t)
+		err = a.reconcileServerState(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "save reconciled agent state") {
+			t.Fatalf("reconcileServerState() error = %v, want save reconciled error", err)
+		}
+		if _, ok := a.state["ses_server_only"]; ok {
+			t.Errorf("in-memory state advanced before reconciled state save: %v", a.state)
+		}
+	})
+}
+
+func TestHostnameTrimmedBeforeSend(t *testing.T) {
+	t.Run("info hostname", func(t *testing.T) {
+		host := "  padded-info-host  "
+		oc := newFakeOpenCode(t, &host)
+		oc.addSession(t, "ses_trim", 1000)
+		sync := newFakeSync(t)
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		if _, err := a.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		calls := sync.snapshot()
+		if len(calls) != 1 || calls[0].Hostname != "padded-info-host" {
+			t.Fatalf("ingest hostname = %v, want trimmed padded-info-host", calls)
+		}
+	})
+	t.Run("config hostname fallback", func(t *testing.T) {
+		oc := newFakeOpenCode(t, nil)
+		oc.addSession(t, "ses_trim_cfg", 1000)
+		sync := newFakeSync(t)
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		cfg.Hostname = "  padded-cfg-host  "
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		if _, err := a.RunOnce(context.Background()); err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		calls := sync.snapshot()
+		if len(calls) != 1 || calls[0].Hostname != "padded-cfg-host" {
+			t.Fatalf("ingest hostname = %v, want trimmed padded-cfg-host", calls)
+		}
+	})
+}

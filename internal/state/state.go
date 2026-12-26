@@ -9,12 +9,22 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+)
+
+// Sentinel errors for state lookups and naming conflicts. Callers classify
+// failures with errors.Is instead of matching driver or message strings.
+var (
+	ErrNotFound  = errors.New("not found")
+	ErrAmbiguous = errors.New("ambiguous")
+	ErrDuplicate = errors.New("already exists")
 )
 
 // Machine is a registered machine. JSON tags are snake_case so the same struct
@@ -84,6 +94,13 @@ var schemaStatements = []string{
 	)`,
 }
 
+func sqliteDSN(path string) string {
+	// Escape the filesystem path as a URL path so '?', '#', spaces, or '%'
+	// cannot be mistaken for DSN query/fragment syntax.
+	escaped := (&url.URL{Path: path}).EscapedPath()
+	return "file:" + escaped + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+}
+
 // Open opens or initializes state.db at path with WAL, foreign keys, and the
 // runtime schema.
 func Open(path string) (*State, error) {
@@ -97,7 +114,7 @@ func Open(path string) (*State, error) {
 			}
 		}
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	dsn := sqliteDSN(path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open state database: %w", err)
@@ -196,8 +213,13 @@ func isUniqueConstraint(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		// Primary SQLite result code is the low byte; extended constraint
+		// codes share SQLITE_CONSTRAINT (19).
+		return sqliteErr.Code()&0xff == sqlite3.SQLITE_CONSTRAINT
+	}
+	return false
 }
 
 func normalizeMode(mode string) string {
@@ -244,10 +266,19 @@ func (s *State) AddMachine(name, mode string) (Machine, error) {
 			}, nil
 		}
 		if isUniqueConstraint(err) {
-			if strings.Contains(err.Error(), "display_name") {
-				return Machine{}, fmt.Errorf("machine display name %q already exists", name)
+			// Determine whether the active display-name unique index rejected
+			// the insert; otherwise it was the (astronomically unlikely)
+			// machine_id collision and another UUID should be tried.
+			existing, lookupErr := s.queryMachines(
+				`SELECT `+machineCols+` FROM machines WHERE display_name COLLATE NOCASE = ? AND archived_at IS NULL LIMIT 1`,
+				name,
+			)
+			if lookupErr != nil {
+				return Machine{}, lookupErr
 			}
-			// Extremely unlikely machine_id collision: try another UUID.
+			if len(existing) > 0 {
+				return Machine{}, fmt.Errorf("machine display name %q %w", name, ErrDuplicate)
+			}
 			continue
 		}
 		return Machine{}, fmt.Errorf("add machine: %w", err)
@@ -274,7 +305,7 @@ func (s *State) EnsureMachine(name, mode string) (Machine, error) {
 	}
 	m, err := s.AddMachine(name, mode)
 	if err != nil {
-		if strings.Contains(err.Error(), "already exists") {
+		if errors.Is(err, ErrDuplicate) {
 			// A concurrent EnsureMachine/AddMachine won the race.
 			existing, lookupErr := s.queryMachines(
 				`SELECT `+machineCols+` FROM machines WHERE display_name COLLATE NOCASE = ? AND archived_at IS NULL LIMIT 1`,
@@ -297,7 +328,7 @@ func (s *State) GetMachine(machineID string) (Machine, error) {
 	row := s.db.QueryRow(`SELECT `+machineCols+` FROM machines WHERE machine_id = ?`, machineID)
 	m, err := scanMachine(row)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Machine{}, fmt.Errorf("machine %q not found", machineID)
+		return Machine{}, fmt.Errorf("machine %q %w", machineID, ErrNotFound)
 	}
 	if err != nil {
 		return Machine{}, fmt.Errorf("get machine: %w", err)
@@ -321,7 +352,7 @@ func ambiguousMachineError(ref string, matches []Machine) error {
 	for _, m := range matches {
 		candidates = append(candidates, fmt.Sprintf("%s (%s)", m.MachineID, m.DisplayName))
 	}
-	return fmt.Errorf("ambiguous machine reference %q: matches %s", ref, strings.Join(candidates, ", "))
+	return fmt.Errorf("%w machine reference %q: matches %s", ErrAmbiguous, ref, strings.Join(candidates, ", "))
 }
 
 // ResolveMachine resolves a user-supplied reference in order: exact machine_id,
@@ -343,7 +374,10 @@ func (s *State) ResolveMachine(ref string) (Machine, error) {
 	}
 
 	// Prefer active machines for name/hostname/prefix; fall back to archived
-	// machines only when no active machine matches.
+	// machines only when no active machine matches. This is intentional: an
+	// archived machine's display name can be reused, so when an active machine
+	// has the same name it shadows the archived one. Archived-only references
+	// (exact machine_id always, or unique name/hostname/prefix) still resolve.
 	for _, archived := range []bool{false, true} {
 		scope := `archived_at IS NULL`
 		order := `created_at, machine_id`
@@ -398,7 +432,7 @@ func (s *State) ResolveMachine(ref string) (Machine, error) {
 		}
 	}
 
-	return Machine{}, fmt.Errorf("machine %q not found", ref)
+	return Machine{}, fmt.Errorf("machine %q %w", ref, ErrNotFound)
 }
 
 // RenameMachine changes a machine's display name without changing its
@@ -423,11 +457,11 @@ func (s *State) RenameMachine(ref, newName string) error {
 		return err
 	}
 	if len(duplicates) > 0 {
-		return fmt.Errorf("machine display name %q already exists", newName)
+		return fmt.Errorf("machine display name %q %w", newName, ErrDuplicate)
 	}
 	if _, err := s.db.Exec(`UPDATE machines SET display_name = ? WHERE machine_id = ?`, newName, m.MachineID); err != nil {
 		if isUniqueConstraint(err) {
-			return fmt.Errorf("machine display name %q already exists", newName)
+			return fmt.Errorf("machine display name %q %w", newName, ErrDuplicate)
 		}
 		return fmt.Errorf("rename machine: %w", err)
 	}
@@ -589,7 +623,7 @@ func (s *State) PullTargetMachine(targetName string) (Machine, error) {
 	var machineID string
 	err := s.db.QueryRow(`SELECT machine_id FROM pull_targets WHERE target_name = ?`, targetName).Scan(&machineID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Machine{}, fmt.Errorf("pull target %q has no machine binding", targetName)
+		return Machine{}, fmt.Errorf("pull target %q has no machine binding: %w", targetName, ErrNotFound)
 	}
 	if err != nil {
 		return Machine{}, fmt.Errorf("lookup pull target %q: %w", targetName, err)
@@ -674,28 +708,26 @@ func (s *State) CreateToken(machineRef string) (token string, tokenID string, er
 	return token, tokenID, nil
 }
 
-// RevokeToken marks a token revoked. Revoking an already revoked token is a
-// no-op; an unknown token_id is an error.
+// RevokeToken marks a token revoked in one atomic UPDATE. Revoking an already
+// revoked token is a no-op that preserves its original revoked_at; an unknown
+// token_id is an error.
 func (s *State) RevokeToken(tokenID string) error {
 	if strings.TrimSpace(tokenID) == "" {
 		return fmt.Errorf("token id must not be empty")
 	}
-	var revoked sql.NullInt64
-	err := s.db.QueryRow(`SELECT revoked_at FROM agent_tokens WHERE token_id = ?`, tokenID).Scan(&revoked)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("token %q not found", tokenID)
-	}
-	if err != nil {
-		return fmt.Errorf("lookup token: %w", err)
-	}
-	if revoked.Valid {
-		return nil
-	}
-	if _, err := s.db.Exec(
-		`UPDATE agent_tokens SET revoked_at = ? WHERE token_id = ? AND revoked_at IS NULL`,
+	res, err := s.db.Exec(
+		`UPDATE agent_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE token_id = ?`,
 		time.Now().UnixMilli(), tokenID,
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("revoke token: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("revoke token: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("token %q %w", tokenID, ErrNotFound)
 	}
 	return nil
 }
@@ -786,13 +818,12 @@ func (s *State) VerifyAgentToken(token string) (machineID string, ok bool, err e
 // increments consecutive_failures and stores errMsg. Non-empty hostname and
 // version update the machine's last observed values.
 func (s *State) RecordMachineCheck(machineID, hostname, version string, ok bool, errMsg string, now int64) error {
-	if _, err := s.GetMachine(machineID); err != nil {
-		return err
-	}
 	hostname = strings.TrimSpace(hostname)
 	version = strings.TrimSpace(version)
+	var res sql.Result
+	var err error
 	if ok {
-		if _, err := s.db.Exec(
+		res, err = s.db.Exec(
 			`UPDATE machines
 			    SET last_seen_at = ?,
 			        last_error = '',
@@ -801,21 +832,27 @@ func (s *State) RecordMachineCheck(machineID, hostname, version string, ok bool,
 			        opencode_version = CASE WHEN ? != '' THEN ? ELSE opencode_version END
 			  WHERE machine_id = ?`,
 			now, hostname, hostname, version, version, machineID,
-		); err != nil {
-			return fmt.Errorf("record machine check: %w", err)
-		}
-		return nil
+		)
+	} else {
+		res, err = s.db.Exec(
+			`UPDATE machines
+			    SET last_error = ?,
+			        consecutive_failures = consecutive_failures + 1,
+			        hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+			        opencode_version = CASE WHEN ? != '' THEN ? ELSE opencode_version END
+			  WHERE machine_id = ?`,
+			errMsg, hostname, hostname, version, version, machineID,
+		)
 	}
-	if _, err := s.db.Exec(
-		`UPDATE machines
-		    SET last_error = ?,
-		        consecutive_failures = consecutive_failures + 1,
-		        hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
-		        opencode_version = CASE WHEN ? != '' THEN ? ELSE opencode_version END
-		  WHERE machine_id = ?`,
-		errMsg, hostname, hostname, version, version, machineID,
-	); err != nil {
+	if err != nil {
 		return fmt.Errorf("record machine check: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("record machine check: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("machine %q %w", machineID, ErrNotFound)
 	}
 	return nil
 }

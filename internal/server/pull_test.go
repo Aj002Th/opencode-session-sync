@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -689,6 +690,189 @@ func TestRunStartsPullImmediately(t *testing.T) {
 			t.Fatal("Run did not pull immediately")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestPullCanceledContextDoesNotRecordFailure(t *testing.T) {
+	fake := newFakeOpenCodeServer(t, "cancel-host", "2.6.7")
+	fake.addSession(newFakeOpenCodeSession(t, "ses_cancel", 2000, "p", "cancel test"))
+	upstream := newFakePullServer(t, fake)
+	s := openTestServer(t, Config{
+		DataDir:  t.TempDir(),
+		APIToken: testOpsToken,
+		PullTargets: []PullTarget{{
+			Name:             "cancel-box",
+			URL:              upstream.URL,
+			OpencodePassword: "pw",
+		}},
+	})
+	target := s.cfg.PullTargets[0]
+	if _, err := s.PullOnce(context.Background(), target); err != nil {
+		t.Fatalf("initial PullOnce() error = %v", err)
+	}
+	machine, err := s.st.ResolveMachine("cancel-box")
+	if err != nil {
+		t.Fatalf("ResolveMachine() error = %v", err)
+	}
+	if machine.LastSeenAt == nil || machine.ConsecutiveFailures != 0 || machine.LastError != "" {
+		t.Fatalf("machine before cancel = %+v, want healthy", machine)
+	}
+	lastSeen := *machine.LastSeenAt
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.PullOnce(ctx, target); err == nil {
+		t.Fatal("PullOnce(canceled) error = nil, want error")
+	}
+	machine, err = s.st.GetMachine(machine.MachineID)
+	if err != nil {
+		t.Fatalf("GetMachine() error = %v", err)
+	}
+	if machine.ConsecutiveFailures != 0 {
+		t.Errorf("ConsecutiveFailures after canceled pull = %d, want 0", machine.ConsecutiveFailures)
+	}
+	if machine.LastError != "" {
+		t.Errorf("LastError after canceled pull = %q, want empty", machine.LastError)
+	}
+	if machine.LastSeenAt == nil || *machine.LastSeenAt != lastSeen {
+		t.Errorf("LastSeenAt after canceled pull = %v, want unchanged %d", machine.LastSeenAt, lastSeen)
+	}
+}
+
+func TestPullRejectsExportSessionIDMismatch(t *testing.T) {
+	fake := newFakeOpenCodeServer(t, "mismatch-host", "2.6.7")
+	wrongRaw := makeRawDoc(t, testDoc{
+		SessionID: "ses_other",
+		ProjectID: "p",
+		Title:     "wrong session",
+		Updated:   2000,
+		Messages:  []map[string]any{userMessage("m_other", "other body", 1900)},
+	})
+	fake.addSession(fakeOpenCodeSession{ID: "ses_listed", ProjectID: "p", Title: "listed", Updated: 2000, Raw: wrongRaw})
+	upstream := newFakePullServer(t, fake)
+	s := openTestServer(t, Config{
+		DataDir:  t.TempDir(),
+		APIToken: testOpsToken,
+		PullTargets: []PullTarget{{
+			Name:             "mismatch-box",
+			URL:              upstream.URL,
+			OpencodePassword: "pw",
+		}},
+	})
+	target := s.cfg.PullTargets[0]
+	ingested, err := s.PullOnce(context.Background(), target)
+	if err == nil {
+		t.Fatal("PullOnce() with mismatched export info.id succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "does not match") {
+		t.Errorf("PullOnce() error = %q, want id mismatch error", err)
+	}
+	if ingested != 0 {
+		t.Errorf("PullOnce() ingested = %d, want 0", ingested)
+	}
+	records, err := s.repo.Records()
+	if err != nil {
+		t.Fatalf("Records() error = %v", err)
+	}
+	if len(records) != 0 {
+		t.Errorf("manifest records after mismatch = %+v, want none", records)
+	}
+	if n, err := s.idx.CountSessions(""); err != nil || n != 0 {
+		t.Errorf("indexed sessions after mismatch = %d, %v; want 0", n, err)
+	}
+	machine, err := s.st.ResolveMachine("mismatch-box")
+	if err != nil {
+		t.Fatalf("ResolveMachine() error = %v", err)
+	}
+	if machine.ConsecutiveFailures != 1 || !strings.Contains(machine.LastError, "does not match") {
+		t.Errorf("machine after mismatch = failures %d last_error %q, want 1 / mismatch", machine.ConsecutiveFailures, machine.LastError)
+	}
+}
+
+func TestPullPreservesOriginalErrorChain(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/info" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"version":`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	s := openTestServer(t, Config{
+		DataDir:  t.TempDir(),
+		APIToken: testOpsToken,
+		PullTargets: []PullTarget{{
+			Name:             "chain-box",
+			URL:              upstream.URL,
+			OpencodePassword: "pw",
+		}},
+	})
+	_, err := s.PullOnce(context.Background(), s.cfg.PullTargets[0])
+	if err == nil {
+		t.Fatal("PullOnce() error = nil, want JSON decode error")
+	}
+	var syntaxErr *json.SyntaxError
+	if !errors.As(err, &syntaxErr) {
+		t.Errorf("PullOnce() error = %v, want wrapped *json.SyntaxError in chain", err)
+	}
+}
+
+func TestRunIsolatesFailingPullTarget(t *testing.T) {
+	failing := newFakeOpenCodeServer(t, "failing-host", "2.6.7")
+	failing.setInfoStatus(http.StatusInternalServerError)
+	failingUpstream := newFakePullServer(t, failing)
+
+	healthy := newFakeOpenCodeServer(t, "healthy-host", "2.6.8")
+	healthy.addSession(newFakeOpenCodeSession(t, "ses_healthy", 3000, "p", "healthy"))
+	healthyUpstream := newFakePullServer(t, healthy)
+
+	s := openTestServer(t, Config{
+		Addr:     "127.0.0.1:0",
+		DataDir:  t.TempDir(),
+		APIToken: testOpsToken,
+		PullTargets: []PullTarget{
+			{Name: "failing-box", URL: failingUpstream.URL, OpencodePassword: "pw", Interval: time.Hour},
+			{Name: "healthy-box", URL: healthyUpstream.URL, OpencodePassword: "pw", Interval: time.Hour},
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+
+	waitForRecord(t, s, "ses_healthy", 3*time.Second)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		failingMachine, err := s.st.ResolveMachine("failing-box")
+		if err == nil && failingMachine.ConsecutiveFailures > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("failing target did not record failure: machine=%+v err=%v", failingMachine, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	healthyMachine, err := s.st.ResolveMachine("healthy-box")
+	if err != nil {
+		t.Fatalf("ResolveMachine(healthy-box): %v", err)
+	}
+	if healthyMachine.LastError != "" || healthyMachine.ConsecutiveFailures != 0 {
+		t.Errorf("healthy target affected by failing target: %+v", healthyMachine)
+	}
+	if healthyMachine.LastSeenAt == nil {
+		t.Error("healthy target LastSeenAt is nil, want successful pull")
 	}
 
 	cancel()

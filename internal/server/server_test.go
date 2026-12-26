@@ -1238,12 +1238,18 @@ func TestUIRootServed(t *testing.T) {
 		"rename-machine-btn", "/rename", "data-tab=\"stats\"",
 		"loadMoreSessionsBtn", "加载更多 / Load more", "next_cursor", "sessionsCount",
 		"params.set('limit', '50')", "params.set('cursor'",
+		"const id = m.machine_id || '';", "const label = m.display_name || id;",
+		"'<option value=\"' + esc(id) + '\">' + esc(label) + '</option>'",
+		"data.candidates", "candidates: ",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("GET / body does not contain %q", want)
 		}
 	}
 
+	if strings.Contains(html, "options.push('<option value=\"' + esc(name) + '\">' + esc(name) + '</option>');") {
+		t.Error("GET / body still uses display name as machine filter option value")
+	}
 	if strings.Contains(html, "params.set('limit', '100')") {
 		t.Error("GET / body still uses the old fixed limit=100 session list")
 	}
@@ -1252,58 +1258,6 @@ func TestUIRootServed(t *testing.T) {
 	resp, body = doRequest(t, ts, http.MethodGet, "/api/v1/sessions", "", nil)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("GET /api/v1/sessions without auth status = %d, want 401; body = %s", resp.StatusCode, body)
-	}
-}
-
-func TestServerRunStopsOnCancel(t *testing.T) {
-	s := openTestServer(t, newTestConfig(t))
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen() error = %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- s.Serve(ctx, ln)
-	}()
-
-	client := &http.Client{Timeout: 200 * time.Millisecond}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		resp, err := client.Get("http://" + ln.Addr().String() + "/")
-		if err == nil {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			t.Fatal("Serve did not start serving UI")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	start := time.Now()
-	cancel()
-	select {
-	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("Serve() error = %v, want nil after cancel", err)
-		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Errorf("Serve() shutdown took %v, want under 1s", elapsed)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("Serve did not return within 1s after context cancel")
-	}
-
-	if conn, err := net.DialTimeout("tcp", ln.Addr().String(), 200*time.Millisecond); err == nil {
-		conn.Close()
-		t.Errorf("listener %s still accepting connections after Serve returned", ln.Addr())
 	}
 }
 
@@ -1326,6 +1280,7 @@ func TestServeStopsOnCancel(t *testing.T) {
 	for {
 		resp, err := client.Get("http://" + ln.Addr().String() + "/api/v1/machines")
 		if err == nil {
+			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusUnauthorized {
 				break
@@ -1337,14 +1292,23 @@ func TestServeStopsOnCancel(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
+	start := time.Now()
 	cancel()
 	select {
 	case err := <-errCh:
 		if err != nil {
 			t.Fatalf("Serve() error = %v, want nil after cancel", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Serve did not return after context cancel")
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("Serve() shutdown took %v, want under 1s", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return within 1s after context cancel")
+	}
+
+	if conn, err := net.DialTimeout("tcp", ln.Addr().String(), 200*time.Millisecond); err == nil {
+		conn.Close()
+		t.Errorf("listener %s still accepting connections after Serve returned", ln.Addr())
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -107,17 +108,42 @@ func NewFromServiceJSON(serviceJSONPath, baseURLOverride string) (*Client, error
 }
 
 func expandHome(path string) (string, error) {
-	if path != "~" && !strings.HasPrefix(path, "~/") {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("opencode: locate home directory: %w", err)
+		}
+		if path == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
+	}
+	if !strings.HasPrefix(path, "~") {
 		return path, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("opencode: locate home directory: %w", err)
+	// ~user or ~user/rest: resolve that user's home directory via os/user.
+	rest := strings.TrimPrefix(path, "~")
+	username := rest
+	remainder := ""
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		username = rest[:i]
+		remainder = rest[i+1:]
 	}
-	if path == "~" {
+	var home string
+	if u, err := user.Lookup(username); err == nil && u.HomeDir != "" {
+		home = u.HomeDir
+	} else if cur, curErr := user.Current(); curErr == nil && cur.HomeDir != "" && cur.Username == username {
+		home = cur.HomeDir
+	} else {
+		if err == nil {
+			err = fmt.Errorf("user %q has no home directory", username)
+		}
+		return "", fmt.Errorf("opencode: expand home %q: %w", path, err)
+	}
+	if remainder == "" {
 		return home, nil
 	}
-	return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
+	return filepath.Join(home, remainder), nil
 }
 
 // Info fetches server version and host information.
@@ -200,31 +226,45 @@ func (c *Client) Import(ctx context.Context, raw json.RawMessage, location strin
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("opencode: decode import document: %w", err)
 	}
-	if len(doc.Info) == 0 {
+	infoTrimmed := bytes.TrimSpace(doc.Info)
+	if len(infoTrimmed) == 0 {
 		return nil, errors.New("opencode: import document missing info")
 	}
-	if len(doc.Messages) == 0 {
+	if bytes.Equal(infoTrimmed, []byte("null")) {
+		return nil, errors.New("opencode: import document info must not be null")
+	}
+	messagesTrimmed := bytes.TrimSpace(doc.Messages)
+	if len(messagesTrimmed) == 0 {
 		return nil, errors.New("opencode: import document missing messages")
 	}
-	payload := struct {
-		Info     json.RawMessage `json:"info"`
-		Messages json.RawMessage `json:"messages"`
-		Location *struct {
-			Directory string `json:"directory"`
-		} `json:"location,omitempty"`
-	}{
-		Info:     doc.Info,
-		Messages: doc.Messages,
+	if bytes.Equal(messagesTrimmed, []byte("null")) {
+		return nil, errors.New("opencode: import document messages must not be null")
 	}
+	if messagesTrimmed[0] != '[' {
+		return nil, errors.New("opencode: import document messages must be an array")
+	}
+	// Build the request body by concatenating the exact raw info and messages
+	// bytes; re-marshalling through encoding/json would reformat them and HTML
+	// escape characters such as '<', '>', and '&'.
+	var buf bytes.Buffer
+	buf.WriteString(`{"info":`)
+	buf.Write(doc.Info)
+	buf.WriteString(`,"messages":`)
+	buf.Write(doc.Messages)
 	if location != "" {
-		payload.Location = &struct {
+		var locationBuf bytes.Buffer
+		enc := json.NewEncoder(&locationBuf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(struct {
 			Directory string `json:"directory"`
-		}{Directory: location}
+		}{Directory: location}); err != nil {
+			return nil, fmt.Errorf("opencode: encode import location: %w", err)
+		}
+		buf.WriteString(`,"location":`)
+		buf.Write(bytes.TrimRight(locationBuf.Bytes(), "\n"))
 	}
-	requestBody, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("opencode: encode import body: %w", err)
-	}
+	buf.WriteByte('}')
+	requestBody := buf.Bytes()
 	body, err := c.do(ctx, http.MethodPost, "/api/experimental/session/import", nil, requestBody)
 	if err != nil {
 		return nil, err

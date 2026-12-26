@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -35,8 +36,11 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 	info, err := cl.Info(ctx)
 	now := time.Now().UnixMilli()
 	if err != nil {
+		if contextCanceled(ctx, err) {
+			return 0, fmt.Errorf("pull %s: info: %w", target.Name, err)
+		}
 		if recErr := s.st.RecordMachineCheck(machine.MachineID, "", "", false, err.Error(), now); recErr != nil {
-			return 0, fmt.Errorf("pull %s: info: %v; record failure: %w", target.Name, err, recErr)
+			return 0, fmt.Errorf("pull %s: info: %w; record failure: %w", target.Name, err, recErr)
 		}
 		return 0, fmt.Errorf("pull %s: info: %w", target.Name, err)
 	}
@@ -49,9 +53,14 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 	}
 
 	fail := func(ingested int, cause error) (int, error) {
+		if contextCanceled(ctx, cause) {
+			// Shutdown cancellation is not a target failure; don't bump
+			// consecutive_failures or overwrite last_error.
+			return ingested, fmt.Errorf("pull %s: %w", target.Name, cause)
+		}
 		now := time.Now().UnixMilli()
 		if recErr := s.st.RecordMachineCheck(machine.MachineID, hostname, info.Version, false, cause.Error(), now); recErr != nil {
-			return ingested, fmt.Errorf("pull %s: %v; record failure: %w", target.Name, cause, recErr)
+			return ingested, fmt.Errorf("pull %s: %w; record failure: %w", target.Name, cause, recErr)
 		}
 		return ingested, fmt.Errorf("pull %s: %w", target.Name, cause)
 	}
@@ -83,6 +92,9 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 		if err != nil {
 			return fail(ingested, err)
 		}
+		if doc.Info.ID != sess.ID {
+			return fail(ingested, fmt.Errorf("exported session id %q does not match listed session id %q", doc.Info.ID, sess.ID))
+		}
 
 		rec := archive.Record{
 			SessionID:      sess.ID,
@@ -94,12 +106,12 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 			ExportedAt:     time.Now().UnixMilli(),
 			Source:         "pull",
 		}
-		hash, _, err := s.repo.Ingest(rec, raw)
+		hash, _, err := s.repo.IngestParsed(rec, raw, doc)
 		if err != nil {
 			return fail(ingested, err)
 		}
 		rec.Hash = hash
-		if err := s.idx.Apply(rec, raw); err != nil {
+		if err := s.idx.ApplyParsed(rec, raw, doc); err != nil {
 			return fail(ingested, err)
 		}
 		if err := s.st.RecordMachineSource(machine.MachineID, "pull"); err != nil {
@@ -128,6 +140,16 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 		}
 	}
 	return ingested, nil
+}
+
+// contextCanceled reports whether an operation failed because the caller's
+// context was canceled (typically server shutdown). Such failures must not be
+// recorded as target health failures.
+func contextCanceled(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled)
 }
 
 // ingestDeletion appends a manifest tombstone and applies it to the live

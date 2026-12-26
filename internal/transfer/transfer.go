@@ -87,7 +87,10 @@ type Location struct {
 	Directory string `json:"directory"`
 }
 
-// FlatMessage is the flattened, indexable form of one message.
+// FlatMessage is the flattened, indexable form of one message. PartCount is
+// the number of content parts in the message (a message without a content
+// array counts as one part), carried from traversal so the index does not have
+// to re-parse the raw message content.
 type FlatMessage struct {
 	MessageID    string
 	Seq          int
@@ -100,6 +103,7 @@ type FlatMessage struct {
 	Cost         float64
 	TokensInput  int64
 	TokensOutput int64
+	PartCount    int
 }
 
 // FlatToolCall is one tool call extracted from assistant content.
@@ -123,12 +127,27 @@ func Parse(raw []byte) (*Document, error) {
 	}
 
 	doc := &Document{}
+	updatedPresent := false
 	if trimmed := bytes.TrimSpace(env.Info); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 		if err := json.Unmarshal(trimmed, &doc.Info); err != nil {
 			return nil, fmt.Errorf("invalid info: %w", err)
 		}
+		// Distinguish an explicit epoch-zero time.updated from a missing field:
+		// the OpenCode export shape allows zero only when the key is present.
+		var probe struct {
+			Time map[string]json.RawMessage `json:"time"`
+		}
+		if err := json.Unmarshal(trimmed, &probe); err != nil {
+			return nil, fmt.Errorf("invalid info: %w", err)
+		}
+		if rawUpdated, ok := probe.Time["updated"]; ok {
+			trimmedUpdated := bytes.TrimSpace(rawUpdated)
+			if len(trimmedUpdated) > 0 && !bytes.Equal(trimmedUpdated, []byte("null")) {
+				updatedPresent = true
+			}
+		}
 	}
-	if err := validateInfo(&doc.Info); err != nil {
+	if err := validateInfo(&doc.Info, updatedPresent); err != nil {
 		return nil, err
 	}
 
@@ -187,7 +206,7 @@ func clipRaw(raw json.RawMessage) []byte {
 	return trimmed
 }
 
-func validateInfo(info *Info) error {
+func validateInfo(info *Info, updatedPresent bool) error {
 	if info.ID == "" {
 		return fmt.Errorf("missing info.id")
 	}
@@ -197,8 +216,11 @@ func validateInfo(info *Info) error {
 	if info.Location.Directory == "" {
 		return fmt.Errorf("missing info.location.directory")
 	}
-	if info.Time.Updated <= 0 {
+	if !updatedPresent {
 		return fmt.Errorf("missing info.time.updated")
+	}
+	if info.Time.Updated < 0 {
+		return fmt.Errorf("invalid info.time.updated: must not be negative")
 	}
 	return nil
 }
@@ -246,7 +268,7 @@ func (d *Document) Flatten() ([]FlatMessage, []FlatToolCall) {
 	for i, raw := range d.Messages {
 		var m rawMessage
 		if err := json.Unmarshal(raw, &m); err != nil {
-			messages = append(messages, FlatMessage{Seq: i})
+			messages = append(messages, FlatMessage{Seq: i, PartCount: 1})
 			continue
 		}
 
@@ -258,6 +280,13 @@ func (d *Document) Flatten() ([]FlatMessage, []FlatToolCall) {
 		if modelID == "" && m.Model != nil {
 			modelID = m.Model.ID
 		}
+		partCount := 1
+		if trimmed := bytes.TrimSpace(m.Content); len(trimmed) > 0 && trimmed[0] == '[' {
+			var items []json.RawMessage
+			if err := json.Unmarshal(trimmed, &items); err == nil {
+				partCount = len(items)
+			}
+		}
 		fm := FlatMessage{
 			MessageID:    m.ID,
 			Seq:          i,
@@ -268,6 +297,7 @@ func (d *Document) Flatten() ([]FlatMessage, []FlatToolCall) {
 			Cost:         m.Cost,
 			TokensInput:  m.Tokens.Input,
 			TokensOutput: m.Tokens.Output,
+			PartCount:    partCount,
 		}
 
 		switch msgType {
@@ -335,6 +365,10 @@ func flattenAssistant(m rawMessage, messageID string, toolCalls []FlatToolCall) 
 			})
 		}
 	}
+	// Join parts with a newline. This is intentional: each text/tool part is a
+	// separate logical block, and newline joining keeps multi-part assistant
+	// messages readable in search results and the UI instead of gluing blocks
+	// together with no separator.
 	return strings.Join(parts, "\n"), hasTool, toolCalls
 }
 

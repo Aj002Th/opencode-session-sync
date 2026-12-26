@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -136,15 +135,26 @@ func (c *Client) doRequest(ctx context.Context, method, path string, query url.V
 
 func decodeData[T any](data []byte, what string) ([]T, error) {
 	var env struct {
-		Data []T `json:"data"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(data, &env); err != nil {
 		return nil, fmt.Errorf("decode %s response: %w", what, err)
 	}
-	if env.Data == nil {
-		return []T{}, nil
+	raw := bytes.TrimSpace(env.Data)
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("decode %s response: missing data field", what)
 	}
-	return env.Data, nil
+	if bytes.Equal(raw, []byte("null")) {
+		return nil, fmt.Errorf("decode %s response: data field is null", what)
+	}
+	var items []T
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("decode %s response data: %w", what, err)
+	}
+	if items == nil {
+		items = []T{}
+	}
+	return items, nil
 }
 
 // ListSessions calls GET /api/v1/sessions.
@@ -213,10 +223,4 @@ func (c *Client) Machines(ctx context.Context) ([]state.Machine, error) {
 func (c *Client) RecordRestore(ctx context.Context, body RestoreRequest) error {
 	_, _, err := c.doRequest(ctx, http.MethodPost, "/api/v1/restores", nil, body)
 	return err
-}
-
-// IsAPIError reports whether err is an *APIError.
-func IsAPIError(err error) bool {
-	var apiErr *APIError
-	return errors.As(err, &apiErr)
 }

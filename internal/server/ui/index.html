@@ -446,7 +446,13 @@
     if (text) {
       try {
         const data = JSON.parse(text);
-        if (data && data.error) message = data.error + ' (HTTP ' + resp.status + ')';
+        if (data && data.error) {
+          let candidateSuffix = '';
+          if (Array.isArray(data.candidates) && data.candidates.length) {
+            candidateSuffix = ' (candidates: ' + data.candidates.join(', ') + ')';
+          }
+          message = data.error + candidateSuffix + ' (HTTP ' + resp.status + ')';
+        }
       } catch (e) {
         message = text.trim() || message;
       }
@@ -509,11 +515,12 @@
       const current = select.value;
       const options = ['<option value="">全部机器</option>'];
       for (const m of state.machines) {
-        const name = m.display_name || m.machine_id;
-        options.push('<option value="' + esc(name) + '">' + esc(name) + '</option>');
+        const id = m.machine_id || '';
+        const label = m.display_name || id;
+        options.push('<option value="' + esc(id) + '">' + esc(label) + '</option>');
       }
       select.innerHTML = options.join('');
-      if (current && state.machines.some(function (m) { return (m.display_name || m.machine_id) === current; })) {
+      if (current && state.machines.some(function (m) { return (m.machine_id || '') === current; })) {
         select.value = current;
       }
     }

@@ -41,15 +41,14 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 func writeStateError(w http.ResponseWriter, err error) {
-	msg := err.Error()
 	status := http.StatusBadRequest
 	switch {
-	case strings.Contains(msg, "not found"):
+	case errors.Is(err, state.ErrNotFound):
 		status = http.StatusNotFound
-	case strings.Contains(msg, "ambiguous"):
+	case errors.Is(err, state.ErrAmbiguous):
 		status = http.StatusConflict
 	}
-	writeError(w, status, msg)
+	writeError(w, status, err.Error())
 }
 
 func encodeCursor(offset int) string {
@@ -155,13 +154,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		AgentVersion:   req.AgentVersion,
 	}
 
-	hash, duplicate, err := s.repo.Ingest(rec, req.Data)
+	hash, duplicate, err := s.repo.IngestParsed(rec, req.Data, doc)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "ingest archive: "+err.Error())
 		return
 	}
 	rec.Hash = hash
-	if err := s.idx.Apply(rec, req.Data); err != nil {
+	if err := s.idx.ApplyParsed(rec, req.Data, doc); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("index apply for hash %s: %v", hash, err))
 		return
 	}
@@ -412,6 +411,60 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": summary})
 }
 
+const maxSessionSummaryHeader = 4096
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+// encodeSessionSummaryHeader serializes the summary for the X-Session-Summary
+// header while keeping the header bounded. Large free-text fields (notably a
+// huge title) are truncated, and as a last resort only identifiers and a
+// bounded title are sent. machine_id/session_id/latest_hash stay accurate.
+func encodeSessionSummaryHeader(summary index.SessionSummary) string {
+	marshal := func(v any) (string, bool) {
+		b, err := json.Marshal(v)
+		if err != nil || len(b) > maxSessionSummaryHeader {
+			return "", false
+		}
+		return string(b), true
+	}
+	if out, ok := marshal(summary); ok {
+		return out
+	}
+	capped := summary
+	capped.MachineID = truncateRunes(capped.MachineID, 128)
+	capped.SessionID = truncateRunes(capped.SessionID, 256)
+	capped.MachineDisplayName = truncateRunes(capped.MachineDisplayName, 128)
+	capped.MachineHostname = truncateRunes(capped.MachineHostname, 128)
+	capped.ProjectID = truncateRunes(capped.ProjectID, 128)
+	capped.Directory = truncateRunes(capped.Directory, 512)
+	capped.Subpath = truncateRunes(capped.Subpath, 128)
+	capped.Title = truncateRunes(capped.Title, 200)
+	capped.ParentID = truncateRunes(capped.ParentID, 128)
+	capped.Agent = truncateRunes(capped.Agent, 128)
+	capped.ModelID = truncateRunes(capped.ModelID, 128)
+	capped.ModelProvider = truncateRunes(capped.ModelProvider, 128)
+	capped.Outcome = truncateRunes(capped.Outcome, 128)
+	if out, ok := marshal(capped); ok {
+		return out
+	}
+	minimal := map[string]any{
+		"machine_id":  capped.MachineID,
+		"session_id":  capped.SessionID,
+		"latest_hash": summary.LatestHash,
+		"title":       capped.Title,
+	}
+	if out, ok := marshal(minimal); ok {
+		return out
+	}
+	return `{"machine_id":"","session_id":"","latest_hash":""}`
+}
+
 func (s *Server) handleSessionRaw(w http.ResponseWriter, r *http.Request) {
 	summary, ok := s.resolveSession(w, r)
 	if !ok {
@@ -422,14 +475,9 @@ func (s *Server) handleSessionRaw(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "load archive object: "+err.Error())
 		return
 	}
-	summaryJSON, err := json.Marshal(summary)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "encode session summary: "+err.Error())
-		return
-	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Archive-Hash", summary.LatestHash)
-	w.Header().Set("X-Session-Summary", string(summaryJSON))
+	w.Header().Set("X-Session-Summary", encodeSessionSummaryHeader(summary))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
 }
@@ -518,13 +566,20 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "to must not be negative")
 		return
 	}
+	if limit, err := queryInt(r, "limit"); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	} else if limit < 0 {
+		writeError(w, http.StatusBadRequest, "limit must not be negative")
+		return
+	}
 	groupBy := strings.TrimSpace(r.URL.Query().Get("group_by"))
 	if groupBy == "" {
 		groupBy = "machine"
 	}
 	rows, err := s.idx.Stats(from, to, groupBy)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid group_by") {
+		if errors.Is(err, index.ErrInvalidGroupBy) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -542,10 +597,25 @@ type restoreRequest struct {
 	Result    string `json:"result"`
 }
 
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("unexpected trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
 func (s *Server) handleRestores(w http.ResponseWriter, r *http.Request) {
 	var req restoreRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err := dec.Decode(&req); err != nil {
+	if err := decodeStrictJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}

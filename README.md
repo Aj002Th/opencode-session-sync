@@ -161,13 +161,13 @@ export OPENCODE_SYNC_TOKEN=<server.yaml 里的 api_token>
 ./opencode-sync ... restore ses_xxx --from "我的笔记本" --to http://desktop:4096 --password ""
 ```
 
-成功后 CLI 除了 `restored ...` 行，还会输出目标 OpenCode 返回的会话摘要（可用时打印 `target_id` / `target_title` / `target_parent_id`）供核对。若归档会话带 `parentID` 且导入失败，错误信息会附上提示：必须先还原父会话。若目标已存在同 ID 会话或目录不存在，OpenCode 返回的错误会原样报出；本工具不会自动删除或改会话 ID。
+成功后 CLI 除了 `restored ...` 行，还会输出目标 OpenCode 返回的会话摘要（可用时打印 `target_id` / `target_title` / `target_parent_id`）供核对。若归档会话带 `parentID` 且导入失败，错误信息会附上提示：必须先还原父会话。若目标已存在同 ID 会话或目录不存在，OpenCode 返回的错误会原样报出；本工具不会自动删除或改会话 ID。`--from` 与 `--location` 两端空白会被去除；仅空白的 `--location` 视为未指定并沿用归档目录。还原审计记录优先使用服务器摘要中的规范 `machine_id`（摘要缺少时才回退到 `--from`）；审计写入失败只会向 stderr 打印 warning，不影响还原结果与退出码，导入失败路径的审计写入失败同样会警告。
 
 ### 5. Web 界面
 
 浏览器打开 `http://192.168.1.10:8080/`，在右上角输入 `server.yaml` 里的 `api_token`（也就是 Ops Token），点击“保存并连接”。Token 保存在浏览器 `localStorage["opsToken"]`，后续 API 请求带 `Authorization: Bearer <token>`；遇到 401 会提示重新输入。
 
-界面包含五个标签页：机器（display_name、machine_id、hostname、状态/失败次数、last_error、最近在线，并带“改名”按钮调用 `POST /api/v1/machines/{id}/rename`）、会话（按机器、标题关键词、project_id、起止时间过滤，列表显示标题/机器/session_id/更新时间/消息数，使用 `/api/v1/sessions?...&limit=50&cursor=` 游标分页：初始加载一页并记录 `next_cursor`，底部“加载更多 / Load more”按钮追加下一页，无下一页时禁用；更改机器/关键词/project/时间过滤会重置列表与游标，顶部显示已加载条数与空状态）、会话详情（标题、元信息、逐条消息类型与扁平化文本/工具调用）、搜索（关键词 + 机器过滤，显示片段结果）、统计（调用 `/api/v1/stats`，按机器/项目/模型聚合会话数、消息数、花费与 token）。界面是单个内嵌 HTML 文件，无外部 CDN/框架依赖。
+界面包含五个标签页：机器（display_name、machine_id、hostname、状态/失败次数、last_error、最近在线，并带“改名”按钮调用 `POST /api/v1/machines/{id}/rename`）、会话（按机器、标题关键词、project_id、起止时间过滤，列表显示标题/机器/session_id/更新时间/消息数，使用 `/api/v1/sessions?...&limit=50&cursor=` 游标分页：初始加载一页并记录 `next_cursor`，底部“加载更多 / Load more”按钮追加下一页，无下一页时禁用；更改机器/关键词/project/时间过滤会重置列表与游标，顶部显示已加载条数与空状态）、会话详情（标题、元信息、逐条消息类型与扁平化文本/工具调用）、搜索（关键词 + 机器过滤，显示片段结果）、统计（调用 `/api/v1/stats`，按机器/项目/模型聚合会话数、消息数、花费与 token）。机器筛选器（会话与搜索页）的选项值使用稳定的 `machine_id`，显示名仅作标签，避免同名机器或改名后歧义；遇到 409 歧义错误时错误提示会列出后端返回的 `candidates` 候选机器。界面是单个内嵌 HTML 文件，无外部 CDN/框架依赖。
 
 ### 6. MCP 客户端
 

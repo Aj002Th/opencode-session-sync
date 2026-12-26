@@ -2,11 +2,11 @@
 package index
 
 import (
-	"bytes"
 	"database/sql"
 	_ "embed"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,12 +18,23 @@ import (
 	"github.com/Aj002Th/opencode-session-sync/internal/transfer"
 )
 
+// ErrInvalidGroupBy is returned when Stats receives an unsupported grouping
+// dimension. Callers classify it with errors.Is.
+var ErrInvalidGroupBy = errors.New("invalid group_by")
+
 //go:embed schema.sql
 var schemaSQL string
 
 // Index is an open index.db database handle.
 type Index struct {
 	db *sql.DB
+}
+
+func sqliteDSN(path string) string {
+	// Escape the filesystem path as a URL path so '?', '#', spaces, or '%'
+	// cannot be mistaken for DSN query/fragment syntax.
+	escaped := (&url.URL{Path: path}).EscapedPath()
+	return "file:" + escaped + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 }
 
 // Open opens or initializes the rebuildable index at path.
@@ -38,7 +49,7 @@ func Open(path string) (*Index, error) {
 			}
 		}
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	dsn := sqliteDSN(path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open index database: %w", err)
@@ -70,27 +81,10 @@ func (ix *Index) Database() *sql.DB {
 	return ix.db
 }
 
-// partCount counts the content items across the document's messages. A message
-// without a content array counts as one part (its own text/summary body).
-func partCount(doc *transfer.Document) int {
+func totalParts(messages []transfer.FlatMessage) int {
 	total := 0
-	for _, raw := range doc.Messages {
-		var m struct {
-			Content json.RawMessage `json:"content"`
-		}
-		if err := json.Unmarshal(raw, &m); err != nil {
-			total++
-			continue
-		}
-		trimmed := bytes.TrimSpace(m.Content)
-		if len(trimmed) > 0 && trimmed[0] == '[' {
-			var items []json.RawMessage
-			if err := json.Unmarshal(trimmed, &items); err == nil {
-				total += len(items)
-				continue
-			}
-		}
-		total++
+	for _, m := range messages {
+		total += m.PartCount
 	}
 	return total
 }
@@ -117,6 +111,16 @@ func (ix *Index) Apply(rec archive.Record, raw []byte) error {
 	doc, err := transfer.Parse(raw)
 	if err != nil {
 		return err
+	}
+	return ix.ApplyParsed(rec, raw, doc)
+}
+
+// ApplyParsed is Apply for callers that already parsed raw. doc must be the
+// result of parsing raw; the raw bytes are still measured for object size but
+// are not parsed again.
+func (ix *Index) ApplyParsed(rec archive.Record, raw []byte, doc *transfer.Document) error {
+	if doc == nil {
+		return fmt.Errorf("parsed document is required")
 	}
 	flatMessages, flatTools := doc.Flatten()
 	info := doc.Info
@@ -258,7 +262,7 @@ func replaceSession(
 		info.Time.Created, info.Time.Updated,
 		nullableInt64(info.Time.Busy), nullableInt64(info.Time.Idle),
 		nullableInt64(info.Time.Viewed), nullableInt64(info.Time.Archived),
-		rec.Hash, len(flatMessages), partCount(doc), lastIngested,
+		rec.Hash, len(flatMessages), totalParts(flatMessages), lastIngested,
 	); err != nil {
 		return fmt.Errorf("upsert session: %w", err)
 	}
@@ -974,7 +978,7 @@ func (ix *Index) Stats(from, to int64, groupBy string) ([]StatRow, error) {
 	case "model":
 		keyExpr = "COALESCE(model_id, '')"
 	default:
-		return nil, fmt.Errorf("invalid group_by %q: must be machine, project, or model", groupBy)
+		return nil, fmt.Errorf("%w %q: must be machine, project, or model", ErrInvalidGroupBy, groupBy)
 	}
 
 	var where []string
