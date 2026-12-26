@@ -1222,6 +1222,37 @@ func TestReconcileServerStateOnlyUpdatesMemory(t *testing.T) {
 	}
 }
 
+func TestRunOnceFreshSessionWithZeroUpdatedIsPushed(t *testing.T) {
+	oc := newFakeOpenCode(t, nil)
+	oc.addSession(t, "ses_zero", 0)
+	sync := newFakeSync(t)
+	cfg := testConfig(t, oc.server.URL, sync.server.URL)
+
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	pushed, err := a.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if pushed != 1 {
+		t.Fatalf("RunOnce() pushed = %d, want 1 for fresh epoch-0 session", pushed)
+	}
+	if got := oc.exportCallCount(); got != 1 {
+		t.Fatalf("export calls = %d, want 1", got)
+	}
+	calls := sync.snapshot()
+	if len(calls) != 1 || sessionIDFromData(t, calls[0].Data) != "ses_zero" {
+		t.Fatalf("ingest calls = %d, want only ses_zero", len(calls))
+	}
+	state := readStateFile(t, cfg.StateFile)
+	updated, ok := state["ses_zero"]
+	if !ok || updated != 0 {
+		t.Fatalf("state = %v, want ses_zero persisted as 0", state)
+	}
+}
+
 func TestRunOnceInvalidLocalListDoesNotDelete(t *testing.T) {
 	cases := []struct {
 		name      string

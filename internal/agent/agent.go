@@ -359,11 +359,12 @@ func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 	}
 
 	for _, sess := range sessions {
-		knownUpdated := a.state[sess.ID]
-		if serverUpdated := a.serverState[sess.ID]; serverUpdated > knownUpdated {
+		knownUpdated, known := a.state[sess.ID]
+		if serverUpdated, ok := a.serverState[sess.ID]; ok && (!known || serverUpdated > knownUpdated) {
 			knownUpdated = serverUpdated
+			known = true
 		}
-		if sess.Time.Updated <= knownUpdated {
+		if known && sess.Time.Updated <= knownUpdated {
 			// Present locally but already current on the server or in local
 			// state: record the local observation (so a later local deletion can
 			// propagate) without re-exporting. Persisted state only ever stores
