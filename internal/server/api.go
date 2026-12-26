@@ -187,8 +187,7 @@ func (s *Server) handleDeletion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req deletionRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err := dec.Decode(&req); err != nil {
+	if err := decodeStrictJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}

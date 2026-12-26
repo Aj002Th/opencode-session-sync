@@ -24,11 +24,13 @@ type fakeSession struct {
 }
 
 type fakeOpenCode struct {
-	mu          sync.Mutex
-	hostname    *string
-	sessions    []fakeSession
-	exportCalls int
-	server      *httptest.Server
+	mu            sync.Mutex
+	hostname      *string
+	sessions      []fakeSession
+	exportCalls   int
+	listResponses []string
+	listCalls     int
+	server        *httptest.Server
 }
 
 func newFakeOpenCode(t *testing.T, hostname *string) *fakeOpenCode {
@@ -72,6 +74,13 @@ func (f *fakeOpenCode) exportCallCount() int {
 	return f.exportCalls
 }
 
+func (f *fakeOpenCode) setListResponses(responses ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listResponses = append([]string(nil), responses...)
+	f.listCalls = 0
+}
+
 func (f *fakeOpenCode) updateSession(t *testing.T, id string, updated int64) {
 	t.Helper()
 	f.mu.Lock()
@@ -112,6 +121,18 @@ func (f *fakeOpenCode) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case r.URL.Path == "/api/session" && r.Method == http.MethodGet:
 		f.mu.Lock()
+		if len(f.listResponses) > 0 {
+			idx := f.listCalls
+			if idx >= len(f.listResponses) {
+				idx = len(f.listResponses) - 1
+			}
+			f.listCalls++
+			body := f.listResponses[idx]
+			f.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+			return
+		}
 		data := make([]map[string]any, 0, len(f.sessions))
 		for _, sess := range f.sessions {
 			data = append(data, map[string]any{
@@ -541,9 +562,17 @@ func TestRunOnceReconcilesServerState(t *testing.T) {
 		if pushed != 0 {
 			t.Fatalf("RunOnce() pushed = %d, want 0", pushed)
 		}
+		if got := oc.exportCallCount(); got != 0 {
+			t.Fatalf("export calls = %d, want 0", got)
+		}
+		// Persisted state records only local observations (ses_2 local 2000),
+		// while the server's newer 2500 remains in memory for skip decisions.
 		state := readStateFile(t, cfg.StateFile)
-		if state["ses_1"] != 1500 || state["ses_2"] != 2500 {
-			t.Fatalf("merged state = %v, want ses_1=1500 ses_2=2500", state)
+		if state["ses_1"] != 1500 || state["ses_2"] != 2000 {
+			t.Fatalf("local observed state = %v, want ses_1=1500 ses_2=2000", state)
+		}
+		if a.serverState["ses_2"] != 2500 {
+			t.Fatalf("in-memory serverState = %v, want ses_2=2500", a.serverState)
 		}
 	})
 
@@ -1104,7 +1133,10 @@ func TestSaveStateFailureDoesNotAdvanceInMemoryState(t *testing.T) {
 		}
 	})
 
-	t.Run("reconcile", func(t *testing.T) {
+}
+
+func TestRunOnceServerOnlySessionsNeverDeletedOrPersisted(t *testing.T) {
+	t.Run("fresh state server-only absent locally", func(t *testing.T) {
 		oc := newFakeOpenCode(t, nil)
 		sync := newFakeSync(t)
 		sync.setServerState(map[string]int64{"ses_server_only": 500})
@@ -1113,15 +1145,184 @@ func TestSaveStateFailureDoesNotAdvanceInMemoryState(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
-		a.cfg.StateFile = blockedStateFile(t)
-		err = a.reconcileServerState(context.Background())
-		if err == nil || !strings.Contains(err.Error(), "save reconciled agent state") {
-			t.Fatalf("reconcileServerState() error = %v, want save reconciled error", err)
+		pushed, err := a.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
 		}
-		if _, ok := a.state["ses_server_only"]; ok {
-			t.Errorf("in-memory state advanced before reconciled state save: %v", a.state)
+		if pushed != 0 {
+			t.Fatalf("RunOnce() pushed = %d, want 0", pushed)
+		}
+		if got := sync.snapshotDeletions(); len(got) != 0 {
+			t.Fatalf("deletion calls = %v, want none", got)
+		}
+		state := readStateFileAllowMissing(t, cfg.StateFile)
+		if _, ok := state["ses_server_only"]; ok {
+			t.Fatalf("server-only session persisted into local state: %v", state)
+		}
+		if len(state) != 0 {
+			t.Fatalf("fresh state = %v, want empty", state)
 		}
 	})
+
+	t.Run("merged token with server target sessions does not delete them", func(t *testing.T) {
+		oc := newFakeOpenCode(t, nil)
+		oc.addSession(t, "ses_source", 1000)
+		sync := newFakeSync(t)
+		// Server state from a merged/target machine contains sessions that are
+		// not present in this agent's local OpenCode.
+		sync.setServerState(map[string]int64{
+			"ses_target_1": 2000,
+			"ses_target_2": 3000,
+		})
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		pushed, err := a.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if pushed != 1 {
+			t.Fatalf("RunOnce() pushed = %d, want 1 local source session", pushed)
+		}
+		if got := sync.snapshotDeletions(); len(got) != 0 {
+			t.Fatalf("deletion calls = %v, want none for server-reconciled IDs", got)
+		}
+		state := readStateFile(t, cfg.StateFile)
+		if len(state) != 1 || state["ses_source"] != 1000 {
+			t.Fatalf("state = %v, want only ses_source=1000", state)
+		}
+		if _, ok := state["ses_target_1"]; ok {
+			t.Fatalf("server target session persisted locally: %v", state)
+		}
+	})
+}
+
+func TestReconcileServerStateOnlyUpdatesMemory(t *testing.T) {
+	oc := newFakeOpenCode(t, nil)
+	sync := newFakeSync(t)
+	sync.setServerState(map[string]int64{"ses_server_only": 500})
+	cfg := testConfig(t, oc.server.URL, sync.server.URL)
+	a, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if err := a.reconcileServerState(context.Background()); err != nil {
+		t.Fatalf("reconcileServerState() error = %v", err)
+	}
+	if a.serverState["ses_server_only"] != 500 {
+		t.Fatalf("serverState = %v, want ses_server_only=500", a.serverState)
+	}
+	if _, ok := a.state["ses_server_only"]; ok {
+		t.Fatalf("local state contains server-only session: %v", a.state)
+	}
+	if _, err := os.Stat(cfg.StateFile); !os.IsNotExist(err) {
+		t.Fatalf("reconcile wrote local state file (stat err = %v)", err)
+	}
+}
+
+func TestRunOnceInvalidLocalListDoesNotDelete(t *testing.T) {
+	cases := []struct {
+		name      string
+		responses []string
+	}{
+		{name: "missing data", responses: []string{`{}`}},
+		{name: "null data", responses: []string{`{"data":null}`}},
+		{name: "non-array data", responses: []string{`{"data":"not-an-array"}`}},
+		{name: "second page null", responses: []string{
+			`{"data":[],"cursor":{"next":"c2"}}`,
+			`{"data":null,"cursor":{"next":null}}`,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oc := newFakeOpenCode(t, nil)
+			oc.setListResponses(tc.responses...)
+			sync := newFakeSync(t)
+			cfg := testConfig(t, oc.server.URL, sync.server.URL)
+			if err := os.MkdirAll(filepath.Dir(cfg.StateFile), 0o755); err != nil {
+				t.Fatalf("mkdir state dir: %v", err)
+			}
+			if err := os.WriteFile(cfg.StateFile, []byte(`{"ses_gone":1000}`), 0o600); err != nil {
+				t.Fatalf("seed state: %v", err)
+			}
+			a, err := New(cfg)
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			pushed, err := a.RunOnce(context.Background())
+			if err == nil {
+				t.Fatal("RunOnce() error = nil, want invalid list data error")
+			}
+			if !strings.Contains(err.Error(), "list sessions") {
+				t.Fatalf("RunOnce() error = %q, want list sessions failure", err.Error())
+			}
+			if pushed != 0 {
+				t.Fatalf("RunOnce() pushed = %d, want 0", pushed)
+			}
+			if got := sync.snapshotDeletions(); len(got) != 0 {
+				t.Fatalf("deletion calls = %v, want none on list failure", got)
+			}
+			state := readStateFile(t, cfg.StateFile)
+			if len(state) != 1 || state["ses_gone"] != 1000 {
+				t.Fatalf("state after list failure = %v, want ses_gone=1000 preserved", state)
+			}
+		})
+	}
+}
+
+func TestLoadConfigAnchorsMergeKeysAndDuplicateRejection(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := t.TempDir()
+
+	anchorPath := filepath.Join(dir, "anchors.yaml")
+	anchorYAML := `_defaults: &defaults
+  server_url: http://sync.example:8080
+  token: anchored-token
+  machine_id: anchored-machine
+  opencode_url: http://127.0.0.1:9999
+  opencode_password: anchored-secret
+  opencode_service_json: ~/custom/service.json
+  state_file: ~/custom/state.json
+  hostname: anchored-host
+  interval: 45s
+<<: *defaults
+token: override-token
+`
+	if err := os.WriteFile(anchorPath, []byte(anchorYAML), 0o600); err != nil {
+		t.Fatalf("write anchors config: %v", err)
+	}
+	cfg, err := LoadConfig(anchorPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(anchors) error = %v", err)
+	}
+	if cfg.ServerURL != "http://sync.example:8080" || cfg.Token != "override-token" ||
+		cfg.MachineID != "anchored-machine" || cfg.OpenCodeURL != "http://127.0.0.1:9999" ||
+		cfg.OpenCodePassword != "anchored-secret" || cfg.Hostname != "anchored-host" {
+		t.Errorf("merged config fields = %+v", cfg)
+	}
+	if cfg.Interval != 45*time.Second {
+		t.Errorf("Interval = %v, want 45s from merge anchor", cfg.Interval)
+	}
+	if cfg.OpenCodeServiceJSON != filepath.Join(home, "custom", "service.json") {
+		t.Errorf("OpenCodeServiceJSON = %q", cfg.OpenCodeServiceJSON)
+	}
+	if cfg.StateFile != filepath.Join(home, "custom", "state.json") {
+		t.Errorf("StateFile = %q", cfg.StateFile)
+	}
+
+	duplicatePath := filepath.Join(dir, "duplicate.yaml")
+	duplicateYAML := "server_url: http://a\ntoken: one\ntoken: two\n"
+	if err := os.WriteFile(duplicatePath, []byte(duplicateYAML), 0o600); err != nil {
+		t.Fatalf("write duplicate config: %v", err)
+	}
+	if _, err := LoadConfig(duplicatePath); err == nil {
+		t.Fatal("LoadConfig(duplicate key) error = nil, want duplicate key rejection")
+	} else if !strings.Contains(err.Error(), "already defined") && !strings.Contains(strings.ToLower(err.Error()), "duplicate") {
+		t.Errorf("LoadConfig(duplicate key) error = %v, want duplicate key error", err)
+	}
 }
 
 func TestHostnameTrimmedBeforeSend(t *testing.T) {

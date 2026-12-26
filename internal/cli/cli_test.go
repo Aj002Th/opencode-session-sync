@@ -560,6 +560,87 @@ func TestRepoRebuildReplaysDeletion(t *testing.T) {
 	}
 }
 
+func TestRepoRebuildPreservesSourceOwnership(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := archive.Open(dir)
+	if err != nil {
+		t.Fatalf("archive.Open() error = %v", err)
+	}
+	idx, err := index.Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("index.Open() error = %v", err)
+	}
+	apply := func(sessionID string, updated int64, source, sourceID string) {
+		t.Helper()
+		raw := makeRawDoc(t, sessionID, "title "+sessionID, updated, []map[string]any{
+			{"id": "m_" + sessionID, "type": "user", "text": "body " + sessionID, "time": map[string]any{"created": updated - 1}},
+		})
+		rec := archive.Record{
+			SessionID: sessionID, MachineID: "m-owner", Hostname: "host", ProjectID: "proj",
+			Directory: "/work/proj", SessionUpdated: updated, ExportedAt: 5000,
+			Source: source, SourceID: sourceID,
+		}
+		hash, _, err := repo.Ingest(rec, raw)
+		if err != nil {
+			t.Fatalf("repo.Ingest(%s) error = %v", sessionID, err)
+		}
+		rec.Hash = hash
+		if err := idx.Apply(rec, raw); err != nil {
+			t.Fatalf("idx.Apply(%s) error = %v", sessionID, err)
+		}
+	}
+	apply("ses_a", 1000, "pull", "target-a")
+	apply("ses_b", 2000, "pull", "target-b")
+	apply("ses_push", 3000, "push", "")
+	if err := idx.Close(); err != nil {
+		t.Fatalf("idx.Close() error = %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		os.Remove(filepath.Join(dir, "index.db"+suffix))
+	}
+
+	code, out, errOut := runCLI(t, "--data-dir", dir, "repo", "rebuild")
+	if code != 0 {
+		t.Fatalf("repo rebuild exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(out, "replayed 3 records") {
+		t.Errorf("repo rebuild output = %q, want replayed 3 records", out)
+	}
+	records, err := repo.Records()
+	if err != nil {
+		t.Fatalf("repo.Records() error = %v", err)
+	}
+	wantSourceID := map[string]string{"ses_a": "target-a", "ses_b": "target-b", "ses_push": ""}
+	for _, rec := range records {
+		if want, ok := wantSourceID[rec.SessionID]; ok && rec.SourceID != want {
+			t.Errorf("manifest %s source_id = %q, want %q", rec.SessionID, rec.SourceID, want)
+		}
+	}
+
+	idx2, err := index.Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("index.Open() after rebuild error = %v", err)
+	}
+	defer idx2.Close()
+	owners, err := idx2.SessionOwners("m-owner")
+	if err != nil {
+		t.Fatalf("SessionOwners(m-owner) error = %v", err)
+	}
+	wantOwners := map[string]string{
+		"ses_a":    "pull:target-a",
+		"ses_b":    "pull:target-b",
+		"ses_push": "push",
+	}
+	if len(owners) != len(wantOwners) {
+		t.Fatalf("owners after rebuild = %+v, want %v", owners, wantOwners)
+	}
+	for _, owner := range owners {
+		if wantOwners[owner.SessionID] != owner.SourceOwner {
+			t.Errorf("owner after rebuild [%s] = %q, want %q", owner.SessionID, owner.SourceOwner, wantOwners[owner.SessionID])
+		}
+	}
+}
+
 func TestSessionsListSearchShowAgainstFakeServer(t *testing.T) {
 	rawDoc := makeRawDoc(t, "ses_1", "修复登录", 1700000000000, []map[string]any{
 		{

@@ -1071,6 +1071,88 @@ func TestApplyPartCountsFromFlatMessages(t *testing.T) {
 	}
 }
 
+func TestSessionSourceOwnerProvenance(t *testing.T) {
+	ix := openTestIndex(t)
+	apply := func(sessionID string, updated int64, source, sourceID string) {
+		t.Helper()
+		raw := docRaw(t, docOptions{SessionID: sessionID, ProjectID: "p", Updated: updated})
+		rec := makeRecord(docOptions{SessionID: sessionID, ProjectID: "p", Updated: updated}, raw)
+		rec.MachineID = "m1"
+		rec.Source = source
+		rec.SourceID = sourceID
+		if err := ix.Apply(rec, raw); err != nil {
+			t.Fatalf("Apply(%s): %v", sessionID, err)
+		}
+	}
+	apply("ses_pull_a", 1000, "pull", "target-a")
+	apply("ses_pull_b", 2000, "pull", "target-b")
+	apply("ses_push", 3000, "push", "")
+	apply("ses_pull_no_id", 4000, "pull", "")
+
+	owners, err := ix.SessionOwners("m1")
+	if err != nil {
+		t.Fatalf("SessionOwners(m1) error = %v", err)
+	}
+	want := map[string]string{
+		"ses_pull_a":     "pull:target-a",
+		"ses_pull_b":     "pull:target-b",
+		"ses_push":       "push",
+		"ses_pull_no_id": "push",
+	}
+	if len(owners) != len(want) {
+		t.Fatalf("SessionOwners(m1) = %+v, want %d entries", owners, len(want))
+	}
+	for _, owner := range owners {
+		if want[owner.SessionID] != owner.SourceOwner {
+			t.Errorf("owner[%s] = %q, want %q", owner.SessionID, owner.SourceOwner, want[owner.SessionID])
+		}
+	}
+}
+
+func TestApplyMergePreservesKeptSessionOwner(t *testing.T) {
+	ix := openTestIndex(t)
+	apply := func(machineID, sessionID string, updated int64, source, sourceID string) {
+		t.Helper()
+		raw := docRaw(t, docOptions{SessionID: sessionID, ProjectID: "p", Updated: updated})
+		rec := makeRecord(docOptions{SessionID: sessionID, ProjectID: "p", Updated: updated}, raw)
+		rec.MachineID = machineID
+		rec.Source = source
+		rec.SourceID = sourceID
+		if err := ix.Apply(rec, raw); err != nil {
+			t.Fatalf("Apply(%s/%s): %v", machineID, sessionID, err)
+		}
+	}
+	// Source is strictly newer: source owner survives on target.
+	apply("target", "ses_source_wins", 1000, "push", "")
+	apply("source", "ses_source_wins", 2000, "pull", "target-b")
+	// Target is newer: target owner survives.
+	apply("target", "ses_target_wins", 3000, "pull", "target-a")
+	apply("source", "ses_target_wins", 2000, "pull", "target-b")
+	// Distinct source session moves with its owner.
+	apply("source", "ses_moved", 2500, "pull", "target-b")
+
+	if err := ix.ApplyMerge("source", "target"); err != nil {
+		t.Fatalf("ApplyMerge() error = %v", err)
+	}
+	owners, err := ix.SessionOwners("target")
+	if err != nil {
+		t.Fatalf("SessionOwners(target) error = %v", err)
+	}
+	want := map[string]string{
+		"ses_source_wins": "pull:target-b",
+		"ses_target_wins": "pull:target-a",
+		"ses_moved":       "pull:target-b",
+	}
+	if len(owners) != len(want) {
+		t.Fatalf("SessionOwners(target) = %+v, want %d entries", owners, len(want))
+	}
+	for _, owner := range owners {
+		if want[owner.SessionID] != owner.SourceOwner {
+			t.Errorf("owner[%s] = %q, want %q", owner.SessionID, owner.SourceOwner, want[owner.SessionID])
+		}
+	}
+}
+
 func TestStatsInvalidGroupBySentinel(t *testing.T) {
 	ix := openTestIndex(t)
 	_, err := ix.Stats(0, 0, "directory")

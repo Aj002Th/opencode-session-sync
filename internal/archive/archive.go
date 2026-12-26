@@ -27,6 +27,7 @@ type Record struct {
 	SessionUpdated int64  `json:"session_updated"`
 	ExportedAt     int64  `json:"exported_at"`
 	Source         string `json:"source"`
+	SourceID       string `json:"source_id,omitempty"`
 	AgentVersion   string `json:"agent_version"`
 	FromMachineID  string `json:"from_machine_id,omitempty"`
 	IntoMachineID  string `json:"into_machine_id,omitempty"`

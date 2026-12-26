@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -695,6 +696,38 @@ func TestRecordRestore(t *testing.T) {
 	}
 	if got[1].id != 2 || got[1].sessionID != "ses_2" || got[1].to != "http://127.0.0.1:4096" || got[1].r != "import failed: 409" || got[1].time <= 0 {
 		t.Errorf("restore row 2 = %+v", got[1])
+	}
+}
+
+func TestOpenPathWithSpecialCharacters(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dir with space ? # and %percent")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir special dir: %v", err)
+	}
+	path := filepath.Join(dir, "state ?#.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(path with ?/#/space/%%) error = %v", err)
+	}
+	m, err := st.AddMachine("special-box", "push")
+	if err != nil {
+		st.Close()
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("state file not created at exact special path %s: %v", path, err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen special-path state error = %v", err)
+	}
+	defer reopened.Close()
+	got, err := reopened.GetMachine(m.MachineID)
+	if err != nil || got.DisplayName != "special-box" {
+		t.Errorf("GetMachine() after reopen = (%+v, %v), want special-box", got, err)
 	}
 }
 

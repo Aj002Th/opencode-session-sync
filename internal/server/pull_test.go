@@ -27,14 +27,16 @@ type fakeOpenCodeSession struct {
 }
 
 type fakeOpenCodeServer struct {
-	t           *testing.T
-	mu          sync.Mutex
-	hostname    string
-	version     string
-	infoStatus  int
-	listStatus  int
-	sessions    []fakeOpenCodeSession
-	exportCalls int
+	t             *testing.T
+	mu            sync.Mutex
+	hostname      string
+	version       string
+	infoStatus    int
+	listStatus    int
+	listResponses []string
+	listCalls     int
+	sessions      []fakeOpenCodeSession
+	exportCalls   int
 }
 
 func newFakeOpenCodeServer(t *testing.T, hostname, version string) *fakeOpenCodeServer {
@@ -85,6 +87,13 @@ func (f *fakeOpenCodeServer) setListStatus(status int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.listStatus = status
+}
+
+func (f *fakeOpenCodeServer) setListResponses(responses ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listResponses = append([]string(nil), responses...)
+	f.listCalls = 0
 }
 
 func (f *fakeOpenCodeServer) removeSession(id string) {
@@ -141,11 +150,27 @@ func (f *fakeOpenCodeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/session" && r.Method == http.MethodGet:
 		f.mu.Lock()
 		listStatus := f.listStatus
+		var rawResponse string
+		hasRawResponse := false
+		if len(f.listResponses) > 0 {
+			idx := f.listCalls
+			if idx >= len(f.listResponses) {
+				idx = len(f.listResponses) - 1
+			}
+			f.listCalls++
+			rawResponse = f.listResponses[idx]
+			hasRawResponse = true
+		}
 		f.mu.Unlock()
 		if listStatus != 0 && listStatus != http.StatusOK {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(listStatus)
 			_, _ = io.WriteString(w, `{"error":"list boom"}`)
+			return
+		}
+		if hasRawResponse {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, rawResponse)
 			return
 		}
 		const pageSize = 50

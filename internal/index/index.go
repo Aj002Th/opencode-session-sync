@@ -65,7 +65,58 @@ func Open(path string) (*Index, error) {
 		db.Close()
 		return nil, fmt.Errorf("initialize index schema: %w", err)
 	}
+	if err := ensureSourceOwnerColumn(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate index schema: %w", err)
+	}
 	return &Index{db: db}, nil
+}
+
+// ensureSourceOwnerColumn adds sessions.source_owner to index databases created
+// before provenance tracking was introduced. Fresh databases already have it
+// from schema.sql.
+func ensureSourceOwnerColumn(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(sessions)`)
+	if err != nil {
+		return fmt.Errorf("inspect sessions schema: %w", err)
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan sessions schema: %w", err)
+		}
+		if name == "source_owner" {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate sessions schema: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close sessions schema rows: %w", err)
+	}
+	if found {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN source_owner TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add sessions.source_owner: %w", err)
+	}
+	return nil
+}
+
+// sessionSourceOwner derives the provenance owner stored on a live session row.
+// Pull-owned sessions are keyed by their configured pull target name; push
+// sessions (and pull records lacking a source id) are owned by "push".
+func sessionSourceOwner(rec archive.Record) string {
+	if rec.Source == "pull" && rec.SourceID != "" {
+		return "pull:" + rec.SourceID
+	}
+	return "push"
 }
 
 // Close closes the underlying database handle.
@@ -227,8 +278,8 @@ func replaceSession(
 			 model_id, model_provider, outcome, cost,
 			 tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
 			 time_created, time_updated, time_busy, time_idle, time_viewed, time_archived,
-			 latest_hash, message_count, part_count, last_ingested_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 latest_hash, source_owner, message_count, part_count, last_ingested_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(machine_id, session_id) DO UPDATE SET
 			project_id = excluded.project_id,
 			directory = excluded.directory,
@@ -252,6 +303,7 @@ func replaceSession(
 			time_viewed = excluded.time_viewed,
 			time_archived = excluded.time_archived,
 			latest_hash = excluded.latest_hash,
+			source_owner = excluded.source_owner,
 			message_count = excluded.message_count,
 			part_count = excluded.part_count,
 			last_ingested_at = excluded.last_ingested_at`,
@@ -262,7 +314,7 @@ func replaceSession(
 		info.Time.Created, info.Time.Updated,
 		nullableInt64(info.Time.Busy), nullableInt64(info.Time.Idle),
 		nullableInt64(info.Time.Viewed), nullableInt64(info.Time.Archived),
-		rec.Hash, len(flatMessages), totalParts(flatMessages), lastIngested,
+		rec.Hash, sessionSourceOwner(rec), len(flatMessages), totalParts(flatMessages), lastIngested,
 	); err != nil {
 		return fmt.Errorf("upsert session: %w", err)
 	}
@@ -637,6 +689,39 @@ func (ix *Index) SessionIDs(machineID string) ([]string, error) {
 		return nil, fmt.Errorf("iterate session ids: %w", err)
 	}
 	return ids, nil
+}
+
+// SessionOwner pairs a live session ID with its provenance owner
+// ("pull:<target name>" or "push").
+type SessionOwner struct {
+	SessionID   string `json:"session_id"`
+	SourceOwner string `json:"source_owner"`
+}
+
+// SessionOwners returns live session IDs and their provenance owners for
+// machineID ordered by session_id. Pull deletion uses this to only delete
+// sessions owned by the configured target.
+func (ix *Index) SessionOwners(machineID string) ([]SessionOwner, error) {
+	rows, err := ix.db.Query(
+		`SELECT session_id, source_owner FROM sessions WHERE machine_id = ? ORDER BY session_id`,
+		machineID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query session owners: %w", err)
+	}
+	defer rows.Close()
+	owners := []SessionOwner{}
+	for rows.Next() {
+		var owner SessionOwner
+		if err := rows.Scan(&owner.SessionID, &owner.SourceOwner); err != nil {
+			return nil, fmt.Errorf("scan session owner: %w", err)
+		}
+		owners = append(owners, owner)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session owners: %w", err)
+	}
+	return owners, nil
 }
 
 // SessionRawMeta returns the latest_hash for raw fetch.

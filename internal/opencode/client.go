@@ -174,7 +174,7 @@ func (c *Client) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 			return nil, err
 		}
 		var page struct {
-			Data   []SessionInfo `json:"data"`
+			Data   json.RawMessage `json:"data"`
 			Cursor struct {
 				Next *string `json:"next"`
 			} `json:"cursor"`
@@ -182,7 +182,21 @@ func (c *Client) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 		if err := json.Unmarshal(body, &page); err != nil {
 			return nil, fmt.Errorf("opencode: decode /api/session: %w", err)
 		}
-		sessions = append(sessions, page.Data...)
+		data := bytes.TrimSpace(page.Data)
+		if len(data) == 0 {
+			return nil, errors.New("opencode: decode /api/session: missing data")
+		}
+		if bytes.Equal(data, []byte("null")) {
+			return nil, errors.New("opencode: decode /api/session: data must be an array, got null")
+		}
+		if data[0] != '[' {
+			return nil, fmt.Errorf("opencode: decode /api/session: data must be an array, got %q", data[0])
+		}
+		var pageSessions []SessionInfo
+		if err := json.Unmarshal(data, &pageSessions); err != nil {
+			return nil, fmt.Errorf("opencode: decode /api/session: %w", err)
+		}
+		sessions = append(sessions, pageSessions...)
 		if page.Cursor.Next == nil || *page.Cursor.Next == "" {
 			return sessions, nil
 		}

@@ -105,6 +105,7 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 			SessionUpdated: doc.Info.Time.Updated,
 			ExportedAt:     time.Now().UnixMilli(),
 			Source:         "pull",
+			SourceID:       target.Name,
 		}
 		hash, _, err := s.repo.IngestParsed(rec, raw, doc)
 		if err != nil {
@@ -121,16 +122,22 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 	}
 
 	// Only after a complete paginated listing succeeds do absent live sessions
-	// count as deleted at the source. Deleted sessions leave the live index, so
+	// owned by this pull target count as deleted at the source. Sessions owned
+	// by push or by another pull target (for example after a machine merge) are
+	// never deleted by this target. Deleted sessions leave the live index, so
 	// subsequent polls do not append duplicate tombstones.
-	liveIDs, err := s.idx.SessionIDs(machine.MachineID)
+	owners, err := s.idx.SessionOwners(machine.MachineID)
 	if err != nil {
 		return fail(ingested, err)
 	}
+	ownerKey := "pull:" + target.Name
 	missing := make([]string, 0)
-	for _, id := range liveIDs {
-		if !sourceIDs[id] {
-			missing = append(missing, id)
+	for _, live := range owners {
+		if live.SourceOwner != ownerKey {
+			continue
+		}
+		if !sourceIDs[live.SessionID] {
+			missing = append(missing, live.SessionID)
 		}
 	}
 	sort.Strings(missing)

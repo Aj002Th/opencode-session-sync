@@ -154,6 +154,71 @@ func TestListSessionsFollowsCursor(t *testing.T) {
 	}
 }
 
+func TestListSessionsRejectsInvalidDataPages(t *testing.T) {
+	cases := []struct {
+		name      string
+		responses []string
+	}{
+		{name: "missing data", responses: []string{`{}`}},
+		{name: "null data", responses: []string{`{"data":null}`}},
+		{name: "object data", responses: []string{`{"data":{"id":"ses_1"}}`}},
+		{name: "string data", responses: []string{`{"data":"nope"}`}},
+		{name: "number data", responses: []string{`{"data":123}`}},
+		{name: "second page null", responses: []string{
+			`{"data":[],"cursor":{"next":"c2"}}`,
+			`{"data":null,"cursor":{"next":null}}`,
+		}},
+		{name: "second page missing data", responses: []string{
+			`{"data":[],"cursor":{"next":"c2"}}`,
+			`{"cursor":{"next":null}}`,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/session" || r.Method != http.MethodGet {
+					t.Errorf("%s %s, want GET /api/session", r.Method, r.URL.Path)
+				}
+				if _, _, ok := r.BasicAuth(); !ok {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				idx := calls
+				if idx >= len(tc.responses) {
+					idx = len(tc.responses) - 1
+				}
+				calls++
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.responses[idx])
+			}))
+			defer srv.Close()
+
+			sessions, err := New(srv.URL, "pw").ListSessions(context.Background())
+			if err == nil {
+				t.Fatalf("ListSessions() with %s succeeded (%+v), want error", tc.name, sessions)
+			}
+			if sessions != nil {
+				t.Errorf("ListSessions() returned partial sessions on error: %+v", sessions)
+			}
+		})
+	}
+
+	// Empty array is a valid complete listing.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[],"cursor":{"next":null}}`)
+	}))
+	defer srv.Close()
+	sessions, err := New(srv.URL, "pw").ListSessions(context.Background())
+	if err != nil {
+		t.Fatalf("ListSessions(empty data array) error = %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Errorf("ListSessions(empty data array) = %+v, want empty", sessions)
+	}
+}
+
 func TestExportPreservesRawBytes(t *testing.T) {
 	raw := json.RawMessage(`{ "info" : {"id":"ses_1", "location" : {"directory":"/tmp/x"}} , "messages" : [ {"id":"m1", "parts":[]} ] }`)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

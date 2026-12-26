@@ -105,9 +105,9 @@ interval: 5m
 ./opencode-sync agent --config agent.yaml
 ```
 
-agent 启动后立即扫描一次，之后按 `interval` 周期扫描；只 export 并 push `time.updated` 有变化的会话，重试和去重见设计文档。`opencode_service_json` 默认就是 `~/.config/opencode/service.json`。每轮扫描前 agent 会用自身的 agent token 调 `GET /api/v1/agent/state`，把服务器索引中该机器各会话的最新 `time.updated` 与本地状态文件按较大值合并（服务器索引优先、本地兜底）；该查询失败时退回本地状态继续扫描，服务器端按 `(machine_id, hash)` 去重。重启或本地状态文件丢失不会全量重推未变化的会话。
+agent 启动后立即扫描一次，之后按 `interval` 周期扫描；只 export 并 push `time.updated` 有变化的会话，重试和去重见设计文档。`opencode_service_json` 默认就是 `~/.config/opencode/service.json`。每轮扫描前 agent 会用自身的 agent token 调 `GET /api/v1/agent/state`，把服务器索引中该机器各会话的最新 `time.updated` 只放入本轮内存态，用于跳过服务器已入库的会话；该查询失败时退回本地状态继续扫描，服务器端按 `(machine_id, hash)` 去重。本地状态文件只持久化本机 OpenCode 实际观测到的会话：如果某会话本地存在而服务器已有相同或更新版本，agent 只记录该本地观测、不重复 export；服务器对账得到的会话（例如机器合并或 token 重绑后服务器上属于目标机器、但本机 OpenCode 中并不存在的会话）永远不会写入本地状态文件，也不会成为删除候选，因此重启、状态文件丢失或机器合并后不会误删服务器上的其他会话。
 
-**已删除会话的传播**：agent 在成功拿到完整本地会话列表后，会对比本地状态文件中记录的会话；凡本地已不存在但状态里仍有的 session，会调用 `POST /api/v1/deletions`（agent token 鉴权，body `{"session_id":"..."}`）传播删除。成功后从本地状态文件移除并持久化；失败则保留状态、下次扫描重试，并在本轮返回包含失败数量的错误。本地状态文件丢失意味着更早的本地删除可能无法传播。服务器端把删除写成 `manifest.jsonl` 的追加 tombstone（`source:"delete"`、空 `hash`、`session_updated` 为删除时间）并移除索引中的 `sessions`/`messages`/`tool_calls` 与 FTS 行，因此列表、详情、搜索、统计和 MCP 不再显示该会话，但 `objects/` 原始归档与版本历史保留作备份，`repo verify` 仍会通过。之后同一会话若重新出现并可再次摄取，会恢复为 live 记录。pull 目标也做同样的事：只有在完整分页列表拉取成功后，源中缺失而索引中仍 live 的该机器会话才会被追加删除，后续轮询不会重复追加 tombstone。
+**已删除会话的传播**：agent 的本地状态文件只包含本机 OpenCode 实际观测到的会话（服务器对账结果仅用于当轮跳过/更新判断，从不持久化）。agent 在成功拿到完整本地会话列表后，只对比这份本地观测状态；凡本地已不存在但本地状态里仍有的 session，会调用 `POST /api/v1/deletions`（agent token 鉴权，body `{"session_id":"..."}`）传播删除。成功后从本地状态文件移除并持久化；失败则保留状态、下次扫描重试，并在本轮返回包含失败数量的错误。本地状态文件丢失意味着更早的本地删除可能无法传播；状态文件新建时服务器上已有的会话不会进入本地状态，也不会被删除。服务器端把删除写成 `manifest.jsonl` 的追加 tombstone（`source:"delete"`、空 `hash`、`session_updated` 为删除时间）并移除索引中的 `sessions`/`messages`/`tool_calls` 与 FTS 行，因此列表、详情、搜索、统计和 MCP 不再显示该会话，但 `objects/` 原始归档与版本历史保留作备份，`repo verify` 仍会通过。之后同一会话若重新出现并可再次摄取，会恢复为 live 记录。pull 目标也做同样的事，但按来源归属限定范围：manifest 摄取记录新增可选 `source_id`（pull 为目标名，push 为空），索引 `sessions.source_owner` 据此记录 `pull:<target name>` 或 `push`，`repo rebuild` 从 manifest 完整恢复归属。只有在完整分页列表拉取成功后，源中缺失、索引中仍 live 且 `source_owner == "pull:<本目标名>"` 的会话才会被追加删除，后续轮询不会重复追加 tombstone；push 入库或其他 pull 目标拥有的会话永不被本目标删除。重命名 pull 目标会让旧目标名拥有的会话保持不动（目标名是归属键，避免误删）。
 
 ### 3. 日常查询
 
@@ -136,7 +136,7 @@ export OPENCODE_SYNC_TOKEN=<server.yaml 里的 api_token>
 
 `machines list` 的 LAST_SEEN 以 RFC3339 显示（从未成功为 `-`）。远程 API/MCP 支持会话过滤与游标分页：`/api/v1/sessions` 接受 `machine`、`project_id`、`q`（标题关键词）、`from`/`to`（epoch 毫秒）与 `limit`/`offset`/`cursor`，有下一页时返回 `next_cursor`；`/api/v1/search` 接受 `q`、`machine`、`project_id`、`from`/`to`；搜索结果返回命中位置附近的有界片段（长消息不会整条返回，`get_session`/`/raw` 才是全文路径）。
 
-`machines merge <source> <target>` 是本地管理命令：解析机器引用后要求 source/target 均为 active 且不同。它按顺序先向 `manifest.jsonl` 追加并 fsync 一条 `source:"merge"` 记录（含 `from_machine_id`/`into_machine_id`），再合并可重建索引，最后更新 `state.db`（agent token 与 pull_targets 绑定移到 target、pull/push 来源与 mode 取并集、source 置 `archived_at` 并保留历史行、名字可复用；还原审计 `restores` 保留原 `from_machine_id` 不随合并改写）。重复 `(machine_id, session_id)` 保留 `time_updated` 更新者（相等保留 target）并丢弃另一份 live 行，较旧版本对象仍留在归档；FTS/搜索与统计同步更新。若中途失败会明确报告已完成到哪一步并提示重建索引。
+`machines merge <source> <target>` 是本地管理命令：解析机器引用后要求 source/target 均为 active 且不同。它按顺序先向 `manifest.jsonl` 追加并 fsync 一条 `source:"merge"` 记录（含 `from_machine_id`/`into_machine_id`），再合并可重建索引，最后更新 `state.db`（agent token 与 pull_targets 绑定移到 target、pull/push 来源与 mode 取并集、source 置 `archived_at` 并保留历史行、名字可复用；还原审计 `restores` 保留原 `from_machine_id` 不随合并改写）。重复 `(machine_id, session_id)` 保留 `time_updated` 更新者（相等保留 target）并丢弃另一份 live 行，保留方的 `source_owner` 来源归属不变，较旧版本对象仍留在归档；FTS/搜索与统计同步更新。若中途失败会明确报告已完成到哪一步并提示重建索引。
 
 归档校验、索引重建与诊断（本地命令，不需要 server 运行；重建不会碰 `state.db`；`repo rebuild` 会按 manifest 顺序重放普通摄取、删除 tombstone 与机器合并记录）：
 
@@ -214,7 +214,7 @@ export OPENCODE_SYNC_TOKEN=<server.yaml 里的 api_token>
 **已做**
 
 - 单二进制：`server`、`agent`、`machines`（add/rename/archive/merge/list）、`tokens`（create/list/revoke）、`sessions`、`restore`、`repo`、`doctor`、`mcp`（stdio 桥）命令。
-- 两条采集路径：服务器端 pull 调度器（稳定 target→machine_id 绑定、按实际来源归纳 mode、完整分页列表后传播源端删除、SIGHUP/`ReloadFromFile` 热加载 pull_targets）与各机器的 push agent（启动/每轮先与服务器索引状态对账、本地删除传播且失败重试保留状态），共用同一摄取/归档/索引路径。
+- 两条采集路径：服务器端 pull 调度器（稳定 target→machine_id 绑定、按实际来源归纳 mode、完整分页列表后仅传播本目标 `pull:<target name>` 归属会话的删除、SIGHUP/`ReloadFromFile` 热加载 pull_targets）与各机器的 push agent（启动/每轮先与服务器索引状态在内存中对账、本地状态文件只持久化本机观测到的会话、本地删除传播且失败重试保留状态），共用同一摄取/归档/索引路径。
 - 内容寻址归档（`objects/` + 追加式 `manifest.jsonl`，对象目录 fsync、撕裂尾部恢复与追加失败回滚；包含摄取记录、删除 tombstone 与机器合并记录）与可重建 SQLite 索引（`index.db`，按 manifest 顺序重放普通摄取/删除/合并）；运行状态单独存在 `state.db`。
 - 运维 HTTP API（`/api/v1/...`，支持筛选、游标分页、机器改名、token 吊销立即生效、agent 删除上报 `POST /api/v1/deletions`）、只读 MCP（`/mcp`，含机器显示名与有界搜索片段）及 stdio MCP 桥（`mcp` 子命令，保留远端工具 schema 与结果）、内嵌单页 Web 界面（`/`，含机器/会话/详情/搜索/统计五页、改名、会话列表游标分页“加载更多”与筛选重置）。
 - 中文/短词搜索（FTS5 trigram + 短查询 LIKE 回退，trim 与通配符转义）、会话还原（输出目标返回摘要、缺父会话提示）与还原审计记录。

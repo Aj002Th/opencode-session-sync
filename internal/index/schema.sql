@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 	time_viewed INTEGER,
 	time_archived INTEGER,
 	latest_hash TEXT NOT NULL REFERENCES objects(hash),
+	source_owner TEXT NOT NULL DEFAULT '',
 	message_count INTEGER NOT NULL DEFAULT 0,
 	part_count INTEGER NOT NULL DEFAULT 0,
 	last_ingested_at INTEGER NOT NULL,

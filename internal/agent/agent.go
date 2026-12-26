@@ -42,68 +42,6 @@ type Config struct {
 	Hostname            string        `yaml:"hostname"`
 }
 
-type durationValue time.Duration
-
-func (d *durationValue) UnmarshalYAML(value *yaml.Node) error {
-	if value.Kind != yaml.ScalarNode {
-		return fmt.Errorf("interval must be a scalar string, got %s", value.Tag)
-	}
-	s := strings.TrimSpace(value.Value)
-	if s == "" {
-		*d = 0
-		return nil
-	}
-	parsed, err := time.ParseDuration(s)
-	if err != nil {
-		return fmt.Errorf("invalid interval %q: %w", value.Value, err)
-	}
-	if parsed < 0 {
-		return fmt.Errorf("interval %q must not be negative", value.Value)
-	}
-	*d = durationValue(parsed)
-	return nil
-}
-
-// UnmarshalYAML decodes the agent configuration directly into Config fields so
-// there is no second mirror struct to drift out of sync.
-func (c *Config) UnmarshalYAML(value *yaml.Node) error {
-	if value.Kind != yaml.MappingNode {
-		return fmt.Errorf("agent config must be a YAML mapping, got %s", value.Tag)
-	}
-	for i := 0; i+1 < len(value.Content); i += 2 {
-		key := value.Content[i].Value
-		node := value.Content[i+1]
-		var err error
-		switch key {
-		case "server_url":
-			err = node.Decode(&c.ServerURL)
-		case "token":
-			err = node.Decode(&c.Token)
-		case "machine_id":
-			err = node.Decode(&c.MachineID)
-		case "opencode_url":
-			err = node.Decode(&c.OpenCodeURL)
-		case "opencode_password":
-			err = node.Decode(&c.OpenCodePassword)
-		case "opencode_service_json":
-			err = node.Decode(&c.OpenCodeServiceJSON)
-		case "interval":
-			var d durationValue
-			if err = node.Decode(&d); err == nil {
-				c.Interval = time.Duration(d)
-			}
-		case "state_file":
-			err = node.Decode(&c.StateFile)
-		case "hostname":
-			err = node.Decode(&c.Hostname)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func defaultStateFile() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -118,15 +56,19 @@ func LoadConfig(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	cfg := Config{Interval: defaultInterval}
+	type configYAML Config
+	if err := yaml.Unmarshal(data, (*configYAML)(&cfg)); err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if cfg.Interval < 0 {
+		return Config{}, fmt.Errorf("parse config %s: interval must not be negative", path)
+	}
+	if cfg.Interval == 0 {
+		cfg.Interval = defaultInterval
 	}
 	cfg.OpenCodeServiceJSON = strings.TrimSpace(cfg.OpenCodeServiceJSON)
 	cfg.StateFile = strings.TrimSpace(cfg.StateFile)
-	if cfg.Interval <= 0 {
-		cfg.Interval = defaultInterval
-	}
 	if cfg.OpenCodeServiceJSON == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -196,10 +138,16 @@ func expandHome(path string) (string, error) {
 
 // Agent pushes changed OpenCode sessions to the sync server.
 type Agent struct {
-	cfg   Config
-	cl    *opencode.Client
-	hc    *http.Client
+	cfg Config
+	cl  *opencode.Client
+	hc  *http.Client
+	// state holds only sessions observed in this agent's own local OpenCode and
+	// is persisted to disk. It is the sole basis for local deletion propagation.
 	state map[string]int64
+	// serverState holds the server index's latest per-session update times for
+	// skip/update decisions only. It is never persisted and never makes an ID
+	// deletion-eligible.
+	serverState map[string]int64
 }
 
 // New builds an Agent from cfg. It loads any previously persisted state file
@@ -335,10 +283,11 @@ type serverSessionUpdate struct {
 }
 
 // reconcileServerState fetches the server's latest per-session update times for
-// this agent's machine and merges them with local state using max(server,
-// local). The server index is authoritative for dedupe; callers fall back to
-// local state when this query fails.
+// this agent's machine. The result is kept in memory for skip/update decisions
+// only; it is never persisted or used as a deletion candidate. Callers fall
+// back to local state when this query fails.
 func (a *Agent) reconcileServerState(ctx context.Context) error {
+	a.serverState = nil
 	endpoint := strings.TrimRight(a.cfg.ServerURL, "/") + "/api/v1/agent/state"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -365,32 +314,24 @@ func (a *Agent) reconcileServerState(ctx context.Context) error {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&payload); err != nil {
 		return fmt.Errorf("decode %s response: %w", endpoint, err)
 	}
-	var next map[string]int64
+	updates := make(map[string]int64, len(payload.Data))
 	for _, update := range payload.Data {
 		if update.SessionID == "" {
 			continue
 		}
-		if update.SessionUpdated > a.state[update.SessionID] {
-			if next == nil {
-				next = cloneState(a.state)
-			}
-			if update.SessionUpdated > next[update.SessionID] {
-				next[update.SessionID] = update.SessionUpdated
-			}
+		if update.SessionUpdated > updates[update.SessionID] {
+			updates[update.SessionID] = update.SessionUpdated
 		}
 	}
-	if next != nil {
-		if err := a.saveStateMap(next); err != nil {
-			return fmt.Errorf("save reconciled agent state: %w", err)
-		}
-		a.state = next
-	}
+	a.serverState = updates
 	return nil
 }
 
-// RunOnce pushes every session that is new or has a newer update timestamp
-// than the persisted state. It first reconciles with the server index
-// (max(server, local)) and falls back to local state if that query fails.
+// RunOnce pushes every locally observed session that is new or has a newer
+// update timestamp than the persisted local state, using the server index only
+// in memory to avoid re-exporting sessions the server already has. Only
+// sessions previously observed in this agent's own local OpenCode (persisted
+// state) can be propagated as deletions.
 func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 	if err := a.reconcileServerState(ctx); err != nil {
 		log.Printf("agent: reconcile server state failed (using local state): %v", err)
@@ -418,7 +359,23 @@ func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 	}
 
 	for _, sess := range sessions {
-		if updated, ok := a.state[sess.ID]; ok && sess.Time.Updated <= updated {
+		knownUpdated := a.state[sess.ID]
+		if serverUpdated := a.serverState[sess.ID]; serverUpdated > knownUpdated {
+			knownUpdated = serverUpdated
+		}
+		if sess.Time.Updated <= knownUpdated {
+			// Present locally but already current on the server or in local
+			// state: record the local observation (so a later local deletion can
+			// propagate) without re-exporting. Persisted state only ever stores
+			// timestamps observed from the local OpenCode listing.
+			if observed, ok := a.state[sess.ID]; !ok || sess.Time.Updated > observed {
+				next := cloneState(a.state)
+				next[sess.ID] = sess.Time.Updated
+				if err := a.saveStateMap(next); err != nil {
+					return pushed, fmt.Errorf("save state after observing session %s: %w", sess.ID, err)
+				}
+				a.state = next
+			}
 			continue
 		}
 		raw, err := a.cl.Export(ctx, sess.ID)
@@ -437,9 +394,10 @@ func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
 		a.state = next
 	}
 
-	// Sessions remembered in local state but absent from a successful complete
-	// local listing were deleted locally; propagate tombstones. Failed deletes
-	// keep their state entry so the next run retries.
+	// Sessions remembered in local observed state but absent from a successful
+	// complete local listing were deleted locally; propagate tombstones. Failed
+	// deletes keep their state entry so the next run retries. serverState is
+	// intentionally not consulted here.
 	missing := make([]string, 0)
 	for id := range a.state {
 		if !current[id] {
