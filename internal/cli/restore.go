@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -55,7 +56,7 @@ func newRestoreCmd(opts *options, stdout, stderr io.Writer) *cobra.Command {
 				machine = summary.MachineID
 			}
 
-			_, importErr := oc.Import(ctx, json.RawMessage(raw), effectiveLocation)
+			imported, importErr := oc.Import(ctx, json.RawMessage(raw), effectiveLocation)
 			if importErr != nil {
 				audit := apiclient.RestoreRequest{
 					SessionID: sessionID,
@@ -66,10 +67,15 @@ func newRestoreCmd(opts *options, stdout, stderr io.Writer) *cobra.Command {
 				}
 				// Audit is best effort; the import error is the important one.
 				_ = client.RecordRestore(ctx, audit)
-				return fmt.Errorf("restore session %s to %s: %w", sessionID, toTarget, importErr)
+				restoreErr := fmt.Errorf("restore session %s to %s: %w", sessionID, toTarget, importErr)
+				if parentID := strings.TrimSpace(doc.Info.ParentID); parentID != "" {
+					restoreErr = fmt.Errorf("%w\nhint: parent session %q must be restored first", restoreErr, parentID)
+				}
+				return restoreErr
 			}
 
 			fmt.Fprintf(stdout, "restored %s to %s (location: %s)\n", sessionID, toTarget, effectiveLocation)
+			printImportSummary(stdout, imported)
 			audit := apiclient.RestoreRequest{
 				SessionID: sessionID,
 				Machine:   machine,
@@ -89,6 +95,47 @@ func newRestoreCmd(opts *options, stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&password, "password", "", "OpenCode server password for a remote --to URL")
 	cmd.Flags().StringVar(&serviceJSON, "service-json", "", "path to OpenCode service.json for local restore")
 	return cmd
+}
+
+func printImportSummary(stdout io.Writer, imported json.RawMessage) {
+	trimmed := bytes.TrimSpace(imported)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return
+	}
+	var summary struct {
+		ID       string `json:"id"`
+		Title    string `json:"title"`
+		ParentID string `json:"parentID"`
+		Info     *struct {
+			ID       string `json:"id"`
+			Title    string `json:"title"`
+			ParentID string `json:"parentID"`
+		} `json:"info"`
+	}
+	if err := json.Unmarshal(trimmed, &summary); err != nil {
+		return
+	}
+	id, title, parentID := summary.ID, summary.Title, summary.ParentID
+	if summary.Info != nil {
+		if id == "" {
+			id = summary.Info.ID
+		}
+		if title == "" {
+			title = summary.Info.Title
+		}
+		if parentID == "" {
+			parentID = summary.Info.ParentID
+		}
+	}
+	if id != "" {
+		fmt.Fprintf(stdout, "target_id: %s\n", id)
+	}
+	if title != "" {
+		fmt.Fprintf(stdout, "target_title: %s\n", title)
+	}
+	if parentID != "" {
+		fmt.Fprintf(stdout, "target_parent_id: %s\n", parentID)
+	}
 }
 
 func opencodeForRestore(target, password, serviceJSON string) (*opencode.Client, error) {

@@ -139,7 +139,52 @@ func Parse(raw []byte) (*Document, error) {
 	if err := json.Unmarshal(messages, &doc.Messages); err != nil {
 		return nil, fmt.Errorf("invalid messages: %w", err)
 	}
+	if err := validateMessages(doc.Messages); err != nil {
+		return nil, err
+	}
 	return doc, nil
+}
+
+// validateMessages ensures every message is a JSON object with a non-empty
+// string id and that ids are unique within the session. This runs before any
+// archive write so malformed exports can never poison the manifest or index.
+func validateMessages(messages []json.RawMessage) error {
+	seen := make(map[string]bool, len(messages))
+	for i, raw := range messages {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return fmt.Errorf("invalid message %d: must be a JSON object", i)
+		}
+		var m struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(trimmed, &m); err != nil {
+			return fmt.Errorf("invalid message %d: %w", i, err)
+		}
+		if len(clipRaw(m.ID)) == 0 {
+			return fmt.Errorf("invalid message %d: missing id", i)
+		}
+		var id string
+		if err := json.Unmarshal(m.ID, &id); err != nil {
+			return fmt.Errorf("invalid message %d: id must be a string", i)
+		}
+		if strings.TrimSpace(id) == "" {
+			return fmt.Errorf("invalid message %d: id must not be empty", i)
+		}
+		if seen[id] {
+			return fmt.Errorf("invalid message %d: duplicate id %q", i, id)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+func clipRaw(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	return trimmed
 }
 
 func validateInfo(info *Info) error {

@@ -251,9 +251,67 @@ func (a *Agent) saveState() error {
 	return nil
 }
 
+type serverSessionUpdate struct {
+	SessionID      string `json:"session_id"`
+	SessionUpdated int64  `json:"session_updated"`
+}
+
+// reconcileServerState fetches the server's latest per-session update times for
+// this agent's machine and merges them with local state using max(server,
+// local). The server index is authoritative for dedupe; callers fall back to
+// local state when this query fails.
+func (a *Agent) reconcileServerState(ctx context.Context) error {
+	endpoint := strings.TrimRight(a.cfg.ServerURL, "/") + "/api/v1/agent/state"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("build agent state request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("Accept", "application/json")
+	resp, err := a.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyLimit))
+		msg := strings.TrimSpace(string(snippet))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return fmt.Errorf("GET %s: HTTP %d: %s", endpoint, resp.StatusCode, msg)
+	}
+	var payload struct {
+		Data []serverSessionUpdate `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(&payload); err != nil {
+		return fmt.Errorf("decode %s response: %w", endpoint, err)
+	}
+	changed := false
+	for _, update := range payload.Data {
+		if update.SessionID == "" {
+			continue
+		}
+		if update.SessionUpdated > a.state[update.SessionID] {
+			a.state[update.SessionID] = update.SessionUpdated
+			changed = true
+		}
+	}
+	if changed {
+		if err := a.saveState(); err != nil {
+			return fmt.Errorf("save reconciled agent state: %w", err)
+		}
+	}
+	return nil
+}
+
 // RunOnce pushes every session that is new or has a newer update timestamp
-// than the persisted state.
+// than the persisted state. It first reconciles with the server index
+// (max(server, local)) and falls back to local state if that query fails.
 func (a *Agent) RunOnce(ctx context.Context) (pushed int, err error) {
+	if err := a.reconcileServerState(ctx); err != nil {
+		log.Printf("agent: reconcile server state failed (using local state): %v", err)
+	}
 	info, err := a.cl.Info(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("get opencode info: %w", err)

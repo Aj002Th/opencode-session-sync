@@ -13,6 +13,7 @@ import (
 
 	"github.com/Aj002Th/opencode-session-sync/internal/archive"
 	"github.com/Aj002Th/opencode-session-sync/internal/index"
+	"github.com/Aj002Th/opencode-session-sync/internal/server"
 	"github.com/Aj002Th/opencode-session-sync/internal/state"
 )
 
@@ -67,8 +68,8 @@ func TestMachinesAddRenameList(t *testing.T) {
 		st.Close()
 		t.Fatalf("ResolveMachine() error = %v", err)
 	}
-	if m.Mode != "both" {
-		t.Errorf("default mode = %q, want both", m.Mode)
+	if m.Mode != "push" {
+		t.Errorf("default mode = %q, want push", m.Mode)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("state.Close() error = %v", err)
@@ -99,10 +100,21 @@ func TestMachinesAddRenameList(t *testing.T) {
 	}
 	for _, want := range []string{
 		"NAME", "MACHINE_ID", "HOSTNAME", "MODE", "STATUS", "LAST_SEEN", "LAST_ERROR",
-		"工作机", m.MachineID, "both", "never",
+		"工作机", m.MachineID, "push", "never",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("machines list output = %q, want contains %q", out, want)
+		}
+	}
+
+	// Bare "machines" defaults to list (spec section 6 example).
+	code, bareOut, errOut := runCLI(t, "--data-dir", dir, "machines")
+	if code != 0 {
+		t.Fatalf("bare machines exit = %d, stderr = %q", code, errOut)
+	}
+	for _, want := range []string{"NAME", "MACHINE_ID", "工作机", m.MachineID} {
+		if !strings.Contains(bareOut, want) {
+			t.Errorf("bare machines output = %q, want contains %q", bareOut, want)
 		}
 	}
 
@@ -124,6 +136,41 @@ func TestMachinesAddRenameList(t *testing.T) {
 	}
 	if !strings.Contains(out, "工作机") || !strings.Contains(out, "archived") {
 		t.Errorf("machines list --all = %q, want archived machine", out)
+	}
+}
+
+func TestMachinesListFormatsLastSeen(t *testing.T) {
+	dir := t.TempDir()
+	code, _, errOut := runCLI(t, "--data-dir", dir, "machines", "add", "--name", "seen-box")
+	if code != 0 {
+		t.Fatalf("machines add exit = %d, stderr = %q", code, errOut)
+	}
+	st, err := state.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open() error = %v", err)
+	}
+	m, err := st.ResolveMachine("seen-box")
+	if err != nil {
+		st.Close()
+		t.Fatalf("ResolveMachine() error = %v", err)
+	}
+	if err := st.RecordMachineCheck(m.MachineID, "host", "1.0", true, "", 1700000000000); err != nil {
+		st.Close()
+		t.Fatalf("RecordMachineCheck() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("state.Close() error = %v", err)
+	}
+
+	code, out, errOut := runCLI(t, "--data-dir", dir, "machines", "list")
+	if code != 0 {
+		t.Fatalf("machines list exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(out, "2023-11-14T22:13:20Z") {
+		t.Errorf("machines list output = %q, want RFC3339 LAST_SEEN", out)
+	}
+	if strings.Contains(out, "1700000000000") {
+		t.Errorf("machines list output = %q, should not contain raw epoch ms", out)
 	}
 }
 
@@ -170,6 +217,84 @@ func TestTokensCreateAndVerify(t *testing.T) {
 	}
 	if !ok || machineID != m.MachineID {
 		t.Errorf("VerifyAgentToken() = (%q, %v), want (%q, true)", machineID, ok, m.MachineID)
+	}
+}
+
+func TestTokensListAndRevoke(t *testing.T) {
+	dir := t.TempDir()
+	code, _, errOut := runCLI(t, "--data-dir", dir, "machines", "add", "--name", "token-box")
+	if code != 0 {
+		t.Fatalf("machines add exit = %d, stderr = %q", code, errOut)
+	}
+	code, out, errOut := runCLI(t, "--data-dir", dir, "tokens", "create", "--machine", "token-box")
+	if code != 0 {
+		t.Fatalf("tokens create exit = %d, stderr = %q", code, errOut)
+	}
+	var token, tokenID string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "token:"):
+			token = strings.TrimSpace(strings.TrimPrefix(line, "token:"))
+		case strings.HasPrefix(line, "token_id:"):
+			tokenID = strings.TrimSpace(strings.TrimPrefix(line, "token_id:"))
+		}
+	}
+	if token == "" || tokenID == "" {
+		t.Fatalf("tokens create output = %q, missing token or token_id", out)
+	}
+
+	code, listOut, errOut := runCLI(t, "--data-dir", dir, "tokens", "list", "--machine", "token-box")
+	if code != 0 {
+		t.Fatalf("tokens list exit = %d, stderr = %q", code, errOut)
+	}
+	for _, want := range []string{"TOKEN_ID", "MACHINE_ID", "MACHINE_NAME", "CREATED_AT", "REVOKED_AT", tokenID, "token-box"} {
+		if !strings.Contains(listOut, want) {
+			t.Errorf("tokens list output = %q, want contains %q", listOut, want)
+		}
+	}
+	if strings.Contains(listOut, token) {
+		t.Errorf("tokens list output = %q leaks plaintext token", listOut)
+	}
+
+	code, revokeOut, errOut := runCLI(t, "--data-dir", dir, "tokens", "revoke", tokenID)
+	if code != 0 {
+		t.Fatalf("tokens revoke exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(revokeOut, tokenID) {
+		t.Errorf("tokens revoke output = %q, want token id", revokeOut)
+	}
+
+	st, err := state.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open() error = %v", err)
+	}
+	defer st.Close()
+	if _, ok, err := st.VerifyAgentToken(token); err != nil || ok {
+		t.Errorf("VerifyAgentToken(revoked) = (_, %v, %v), want (_, false, nil)", ok, err)
+	}
+	code, listOut, errOut = runCLI(t, "--data-dir", dir, "tokens", "list")
+	if code != 0 {
+		t.Fatalf("tokens list after revoke exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(listOut, tokenID) || strings.Contains(listOut, token) {
+		t.Errorf("tokens list after revoke = %q, want token id and no plaintext", listOut)
+	}
+	lines := strings.Split(strings.TrimSpace(listOut), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("tokens list after revoke = %q, want header + row", listOut)
+	}
+	fields := strings.Fields(lines[1])
+	if len(fields) == 0 || fields[len(fields)-1] == "-" {
+		t.Errorf("tokens list after revoke row = %q, want non-empty REVOKED_AT", lines[1])
+	}
+
+	code, _, errOut = runCLI(t, "--data-dir", dir, "tokens", "revoke", "no-such-token")
+	if code == 0 {
+		t.Fatal("tokens revoke unknown token exit = 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "not found") {
+		t.Errorf("tokens revoke unknown stderr = %q, want not found", errOut)
 	}
 }
 
@@ -291,6 +416,86 @@ func TestRepoRebuildPreservesStateDb(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("machines = %+v, want machine named 保留我", machines)
+	}
+}
+
+func TestServerIngestThenRepoRebuild(t *testing.T) {
+	dir := t.TempDir()
+	st, err := state.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open() error = %v", err)
+	}
+	m, err := st.AddMachine("push-box", "push")
+	if err != nil {
+		st.Close()
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	token, _, err := st.CreateToken(m.MachineID)
+	if err != nil {
+		st.Close()
+		t.Fatalf("CreateToken() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("state.Close() error = %v", err)
+	}
+
+	srv, err := server.New(server.Config{DataDir: dir, APIToken: "ops-secret"})
+	if err != nil {
+		t.Fatalf("server.New() error = %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	raw := makeRawDoc(t, "ses_rebuild", "重建会话", 2000, []map[string]any{
+		{"id": "msg_1", "type": "user", "text": "hello rebuild", "time": map[string]any{"created": 1900}},
+		{"id": "msg_2", "type": "assistant", "time": map[string]any{"created": 1950}, "content": []map[string]any{
+			{"type": "text", "text": "world"},
+		}},
+	})
+	payload, err := json.Marshal(map[string]any{
+		"hostname":      "push-host",
+		"agent_version": "v0.0.1",
+		"data":          json.RawMessage(raw),
+	})
+	if err != nil {
+		t.Fatalf("marshal ingest body: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("NewRequest() error = %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/v1/ingest: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status = %d, body = %s", resp.StatusCode, respBody)
+	}
+	ts.Close()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("server.Close() error = %v", err)
+	}
+
+	code, out, errOut := runCLI(t, "--data-dir", dir, "repo", "rebuild")
+	if code != 0 {
+		t.Fatalf("repo rebuild after ingest exit = %d, stderr = %q", code, errOut)
+	}
+	if !strings.Contains(out, "1") {
+		t.Errorf("repo rebuild output = %q, want replayed count 1", out)
+	}
+	idx, err := index.Open(filepath.Join(dir, "index.db"))
+	if err != nil {
+		t.Fatalf("index.Open() after rebuild error = %v", err)
+	}
+	defer idx.Close()
+	sessions, err := idx.ListSessions(index.SessionFilter{})
+	if err != nil {
+		t.Fatalf("ListSessions() error = %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].SessionID != "ses_rebuild" || sessions[0].Title != "重建会话" {
+		t.Errorf("sessions after ingest+rebuild = %+v", sessions)
 	}
 }
 

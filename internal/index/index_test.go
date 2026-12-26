@@ -614,6 +614,143 @@ func TestApplyInvalidRawLeavesIndexUnchanged(t *testing.T) {
 	}
 }
 
+func TestSearchSnippetBoundedAndTrimsQuery(t *testing.T) {
+	ix := openTestIndex(t)
+	longPrefix := strings.Repeat("prefix-", 100)
+	longSuffix := strings.Repeat("suffix-", 100)
+	needle := "needle登录失败"
+	largeText := longPrefix + needle + longSuffix
+	applyDoc(t, ix, "m1", docOptions{
+		SessionID: "ses_large", ProjectID: "p1", Title: "large", Updated: 200,
+		Messages: []map[string]any{
+			userMsg("msg_long", largeText, 110),
+			userMsg("msg_short", "登录失败排查", 120),
+		},
+	})
+
+	// Trimmed two-rune Chinese query uses LIKE and returns a short matching hit.
+	short, err := ix.SearchMessages("  登录  ", SessionFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessages(trimmed short) error = %v", err)
+	}
+	foundShort := false
+	for _, h := range short {
+		if h.MessageID == "msg_short" && h.Text == "登录失败排查" {
+			foundShort = true
+		}
+		if h.MessageID == "msg_long" && len([]rune(h.Text)) > snippetRunes+6 {
+			t.Errorf("long hit on short query snippet not bounded: %d runes", len([]rune(h.Text)))
+		}
+	}
+	if !foundShort {
+		t.Fatalf("trimmed short search = %+v, want msg_short with unchanged short text", short)
+	}
+
+	// Long query uses FTS and the returned text is bounded around the match.
+	long, err := ix.SearchMessages(strings.TrimSpace(needle), SessionFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessages(long snippet) error = %v", err)
+	}
+	if len(long) != 1 || long[0].MessageID != "msg_long" {
+		t.Fatalf("long search = %+v, want msg_long", long)
+	}
+	snippet := long[0].Text
+	if got := len([]rune(snippet)); got > snippetRunes+6 {
+		t.Errorf("snippet length = %d runes, want <= %d", got, snippetRunes+6)
+	}
+	if !strings.Contains(snippet, needle) {
+		t.Errorf("snippet = %q, want it to contain %q", snippet, needle)
+	}
+	if !strings.HasPrefix(snippet, "...") || !strings.HasSuffix(snippet, "...") {
+		t.Errorf("snippet = %q, want ellipses on both sides", snippet)
+	}
+	if len([]rune(largeText)) == len([]rune(snippet)) {
+		t.Error("snippet was not shortened")
+	}
+}
+
+func TestSearchAndListEscapeLikeWildcards(t *testing.T) {
+	ix := openTestIndex(t)
+	applyDoc(t, ix, "m1", docOptions{
+		SessionID: "ses_wild", ProjectID: "p1", Title: "100% done_now", Updated: 200,
+		Messages: []map[string]any{
+			userMsg("msg_pct", "value is 50% off", 110),
+			userMsg("msg_plain", "value is 50 off", 120),
+			userMsg("msg_us", "snake_case_name", 130),
+			userMsg("msg_dash", "snakeXcaseXname", 140),
+		},
+	})
+
+	hits, err := ix.SearchMessages("%", SessionFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessages(%%): %v", err)
+	}
+	if len(hits) != 1 || hits[0].MessageID != "msg_pct" {
+		t.Errorf("SearchMessages(%%) = %+v, want literal percent hit only", hits)
+	}
+
+	hits, err = ix.SearchMessages("_", SessionFilter{})
+	if err != nil {
+		t.Fatalf("SearchMessages(_): %v", err)
+	}
+	foundUS := false
+	for _, h := range hits {
+		if h.MessageID == "msg_dash" {
+			t.Errorf("SearchMessages(_) matched msg_dash; underscore was treated as wildcard")
+		}
+		if h.MessageID == "msg_us" {
+			foundUS = true
+		}
+	}
+	if !foundUS {
+		t.Errorf("SearchMessages(_) = %+v, want msg_us", hits)
+	}
+
+	sessions, err := ix.ListSessions(SessionFilter{Query: "100%"})
+	if err != nil {
+		t.Fatalf("ListSessions(100%%): %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].SessionID != "ses_wild" {
+		t.Errorf("ListSessions(100%%) = %+v, want ses_wild", sessions)
+	}
+	sessions, err = ix.ListSessions(SessionFilter{Query: "100x"})
+	if err != nil {
+		t.Fatalf("ListSessions(100x): %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Errorf("ListSessions(100x) = %+v, want none (no wildcard match)", sessions)
+	}
+}
+
+func TestSessionUpdates(t *testing.T) {
+	ix := openTestIndex(t)
+	applyDoc(t, ix, "m1", docOptions{
+		SessionID: "ses_a", ProjectID: "p1", Updated: 111,
+		Messages: []map[string]any{userMsg("msg_1", "a", 1)},
+	})
+	applyDoc(t, ix, "m1", docOptions{
+		SessionID: "ses_b", ProjectID: "p1", Updated: 222,
+		Messages: []map[string]any{userMsg("msg_1", "b", 2)},
+	})
+	applyDoc(t, ix, "m2", docOptions{
+		SessionID: "ses_c", ProjectID: "p1", Updated: 333,
+		Messages: []map[string]any{userMsg("msg_1", "c", 3)},
+	})
+
+	updates, err := ix.SessionUpdates("m1")
+	if err != nil {
+		t.Fatalf("SessionUpdates(m1) error = %v", err)
+	}
+	if len(updates) != 2 || updates[0] != (SessionUpdate{SessionID: "ses_a", SessionUpdated: 111}) ||
+		updates[1] != (SessionUpdate{SessionID: "ses_b", SessionUpdated: 222}) {
+		t.Errorf("SessionUpdates(m1) = %+v", updates)
+	}
+	empty, err := ix.SessionUpdates("missing")
+	if err != nil || len(empty) != 0 {
+		t.Errorf("SessionUpdates(missing) = %+v, %v; want empty", empty, err)
+	}
+}
+
 func TestOpenRejectsEmptyPath(t *testing.T) {
 	if _, err := Open("  "); err == nil {
 		t.Error("Open(blank) succeeded, want error")

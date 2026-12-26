@@ -216,6 +216,7 @@ api_token: secret
 pull_targets:
   - name: box
     url: http://box:4096
+    machine_id: prebound-id
     opencode_password: pw
     interval: 5m
   - name: default-box
@@ -234,7 +235,8 @@ pull_targets:
 		t.Fatalf("len(PullTargets) = %d, want 3", len(cfg.PullTargets))
 	}
 	p0 := cfg.PullTargets[0]
-	if p0.Name != "box" || p0.URL != "http://box:4096" || p0.OpencodePassword != "pw" || p0.Interval != 5*time.Minute {
+	if p0.Name != "box" || p0.URL != "http://box:4096" || p0.MachineID != "prebound-id" ||
+		p0.OpencodePassword != "pw" || p0.Interval != 5*time.Minute {
 		t.Errorf("PullTargets[0] = %+v", p0)
 	}
 	if got := cfg.PullTargets[1].Interval; got != 90*time.Second {
@@ -397,6 +399,8 @@ func TestOpsRoutesRequireAPIToken(t *testing.T) {
 		path   string
 	}{
 		{http.MethodGet, "/api/v1/machines"},
+		{http.MethodPost, "/api/v1/machines/some-id/rename"},
+		{http.MethodGet, "/api/v1/agent/state"},
 		{http.MethodGet, "/api/v1/sessions"},
 		{http.MethodGet, "/api/v1/sessions/ses_x"},
 		{http.MethodGet, "/api/v1/sessions/ses_x/raw"},
@@ -816,6 +820,369 @@ func TestIngestRejectsMalformedData(t *testing.T) {
 	}
 }
 
+func TestIngestRejectsMalformedMessageIDs(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	_, token := addMachineWithToken(t, s, "badmsg-box", "push")
+
+	validInfo := `{"id":"ses_badmsg","projectID":"p1","location":{"directory":"/tmp/p"},"time":{"updated":100}}`
+	cases := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{
+			name: "non-object message",
+			raw:  []byte(`{"info":` + validInfo + `,"messages":["oops"]}`),
+			want: "must be a JSON object",
+		},
+		{
+			name: "missing message id",
+			raw:  []byte(`{"info":` + validInfo + `,"messages":[{"type":"user","text":"hi"}]}`),
+			want: "missing id",
+		},
+		{
+			name: "duplicate message id",
+			raw:  []byte(`{"info":` + validInfo + `,"messages":[{"id":"m1","type":"user"},{"id":"m1","type":"assistant"}]}`),
+			want: "duplicate id",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body := doRequest(t, ts, http.MethodPost, "/api/v1/ingest", token, ingestBody("badmsg-host", "v0.0.1", tc.raw))
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400; body = %s", resp.StatusCode, body)
+			}
+			msg := errorMessage(t, body)
+			if !strings.Contains(msg, tc.want) {
+				t.Errorf("error = %q, want contains %q", msg, tc.want)
+			}
+			records, err := s.repo.Records()
+			if err != nil {
+				t.Fatalf("Records() error = %v", err)
+			}
+			if len(records) != 0 {
+				t.Errorf("manifest records after malformed messages = %d, want 0", len(records))
+			}
+			entries, err := os.ReadDir(filepath.Join(s.cfg.DataDir, "objects"))
+			if err != nil {
+				t.Fatalf("ReadDir(objects) error = %v", err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("objects dir after malformed messages has %d entries, want 0", len(entries))
+			}
+		})
+	}
+}
+
+func TestSessionSearchFiltersAndCursorPagination(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	_, token := addMachineWithToken(t, s, "api-filter-box", "push")
+
+	mustIngest(t, ts, token, "api-filter-host", makeRawDoc(t, testDoc{
+		SessionID: "ses_a", ProjectID: "p1", Title: "Alpha login", Updated: 1000,
+		Messages: []map[string]any{userMessage("m1", "登录 alpha", 900)},
+	}))
+	mustIngest(t, ts, token, "api-filter-host", makeRawDoc(t, testDoc{
+		SessionID: "ses_b", ProjectID: "p1", Title: "Beta other", Updated: 2000,
+		Messages: []map[string]any{userMessage("m1", "登录 beta", 1900)},
+	}))
+	mustIngest(t, ts, token, "api-filter-host", makeRawDoc(t, testDoc{
+		SessionID: "ses_c", ProjectID: "p2", Title: "Gamma login", Updated: 3000,
+		Messages: []map[string]any{userMessage("m1", "登录 gamma", 2900)},
+	}))
+
+	type listResp struct {
+		Data       []index.SessionSummary `json:"data"`
+		NextCursor string                 `json:"next_cursor"`
+	}
+	getList := func(query string) listResp {
+		t.Helper()
+		resp, body := doRequest(t, ts, http.MethodGet, "/api/v1/sessions"+query, testOpsToken, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/v1/sessions%s status = %d body = %s", query, resp.StatusCode, body)
+		}
+		var out listResp
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode sessions response: %v", err)
+		}
+		return out
+	}
+
+	if out := getList("?project_id=p1"); len(out.Data) != 2 || out.Data[0].SessionID != "ses_b" || out.Data[1].SessionID != "ses_a" {
+		t.Errorf("project filter = %+v", out.Data)
+	}
+	if out := getList("?q=Alpha"); len(out.Data) != 1 || out.Data[0].SessionID != "ses_a" {
+		t.Errorf("keyword filter = %+v", out.Data)
+	}
+	if out := getList("?from=1500&to=2500"); len(out.Data) != 1 || out.Data[0].SessionID != "ses_b" {
+		t.Errorf("time filter = %+v", out.Data)
+	}
+
+	page1 := getList("?limit=2")
+	if len(page1.Data) != 2 || page1.Data[0].SessionID != "ses_c" || page1.Data[1].SessionID != "ses_b" {
+		t.Fatalf("page1 = %+v", page1.Data)
+	}
+	if page1.NextCursor == "" {
+		t.Fatal("page1 next_cursor is empty, want cursor")
+	}
+	page2 := getList("?limit=2&cursor=" + url.QueryEscape(page1.NextCursor))
+	if len(page2.Data) != 1 || page2.Data[0].SessionID != "ses_a" {
+		t.Errorf("page2 = %+v", page2.Data)
+	}
+	if page2.NextCursor != "" {
+		t.Errorf("page2 next_cursor = %q, want empty", page2.NextCursor)
+	}
+
+	for _, query := range []string{"?limit=-1", "?offset=-1", "?from=-1", "?to=-1", "?cursor=bad!!", "?limit=abc"} {
+		resp, body := doRequest(t, ts, http.MethodGet, "/api/v1/sessions"+query, testOpsToken, nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET /api/v1/sessions%s status = %d, want 400; body = %s", query, resp.StatusCode, body)
+		}
+		errorMessage(t, body)
+	}
+
+	// Search filters and trimmed query.
+	type searchResp struct {
+		Data []index.MessageHit `json:"data"`
+	}
+	getSearch := func(query string) searchResp {
+		t.Helper()
+		resp, body := doRequest(t, ts, http.MethodGet, "/api/v1/search"+query, testOpsToken, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/v1/search%s status = %d body = %s", query, resp.StatusCode, body)
+		}
+		var out searchResp
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode search response: %v", err)
+		}
+		return out
+	}
+	if out := getSearch("?q=" + url.QueryEscape(" 登录 ") + "&project_id=p2"); len(out.Data) != 1 || out.Data[0].SessionID != "ses_c" {
+		t.Errorf("search project filter = %+v", out.Data)
+	}
+	if out := getSearch("?q=" + url.QueryEscape("登录") + "&from=1500&to=2500"); len(out.Data) != 1 || out.Data[0].SessionID != "ses_b" {
+		t.Errorf("search time filter = %+v", out.Data)
+	}
+	for _, query := range []string{"?q=x&limit=-1", "?q=x&from=-1", "?q=x&to=-1", "?q=+"} {
+		resp, body := doRequest(t, ts, http.MethodGet, "/api/v1/search"+query, testOpsToken, nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET /api/v1/search%s status = %d, want 400; body = %s", query, resp.StatusCode, body)
+		}
+		errorMessage(t, body)
+	}
+}
+
+func TestRenameMachineEndpoint(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	m, _ := addMachineWithToken(t, s, "rename-box", "push")
+	other, _ := addMachineWithToken(t, s, "other-box", "push")
+
+	resp, body := doRequest(t, ts, http.MethodPost, "/api/v1/machines/"+m.MachineID+"/rename", testOpsToken,
+		[]byte(`{"display_name":"新名字"}`))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rename status = %d, want 200; body = %s", resp.StatusCode, body)
+	}
+	var renamed struct {
+		Data state.Machine `json:"data"`
+	}
+	if err := json.Unmarshal(body, &renamed); err != nil {
+		t.Fatalf("decode rename response: %v", err)
+	}
+	if renamed.Data.MachineID != m.MachineID || renamed.Data.DisplayName != "新名字" {
+		t.Errorf("rename response = %+v, want id %s name 新名字", renamed.Data, m.MachineID)
+	}
+	got, err := s.st.ResolveMachine("新名字")
+	if err != nil || got.MachineID != m.MachineID {
+		t.Errorf("ResolveMachine(新名字) = %+v, %v; want %s", got, err, m.MachineID)
+	}
+
+	// Renaming by display-name reference works too.
+	resp, body = doRequest(t, ts, http.MethodPost, "/api/v1/machines/other-box/rename", testOpsToken,
+		[]byte(`{"display_name":"another-box"}`))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rename by display name status = %d body = %s", resp.StatusCode, body)
+	}
+	got, err = s.st.GetMachine(other.MachineID)
+	if err != nil || got.DisplayName != "another-box" {
+		t.Errorf("renamed other machine = %+v, %v", got, err)
+	}
+
+	// Duplicate active name, empty name, unknown machine are rejected.
+	resp, body = doRequest(t, ts, http.MethodPost, "/api/v1/machines/"+m.MachineID+"/rename", testOpsToken,
+		[]byte(`{"display_name":"another-box"}`))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("duplicate rename status = %d, want 400; body = %s", resp.StatusCode, body)
+	}
+	errorMessage(t, body)
+	resp, body = doRequest(t, ts, http.MethodPost, "/api/v1/machines/"+m.MachineID+"/rename", testOpsToken,
+		[]byte(`{"display_name":"  "}`))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("empty rename status = %d, want 400; body = %s", resp.StatusCode, body)
+	}
+	errorMessage(t, body)
+	resp, body = doRequest(t, ts, http.MethodPost, "/api/v1/machines/no-such-machine/rename", testOpsToken,
+		[]byte(`{"display_name":"whatever"}`))
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown machine rename status = %d, want 404; body = %s", resp.StatusCode, body)
+	}
+	errorMessage(t, body)
+}
+
+func TestAgentStateEndpointAndAuth(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	m, token := addMachineWithToken(t, s, "agent-state-box", "push")
+
+	raw1 := makeRawDoc(t, testDoc{
+		SessionID: "ses_agent_1", ProjectID: "p1", Title: "One", Updated: 111,
+		Messages: []map[string]any{userMessage("m1", "one", 100)},
+	})
+	raw2 := makeRawDoc(t, testDoc{
+		SessionID: "ses_agent_2", ProjectID: "p1", Title: "Two", Updated: 222,
+		Messages: []map[string]any{userMessage("m1", "two", 200)},
+	})
+	mustIngest(t, ts, token, "agent-state-host", raw1)
+	mustIngest(t, ts, token, "agent-state-host", raw2)
+
+	resp, body := doRequest(t, ts, http.MethodGet, "/api/v1/agent/state", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("agent state status = %d, want 200; body = %s", resp.StatusCode, body)
+	}
+	var payload struct {
+		Data []index.SessionUpdate `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("decode agent state: %v", err)
+	}
+	if len(payload.Data) != 2 ||
+		payload.Data[0] != (index.SessionUpdate{SessionID: "ses_agent_1", SessionUpdated: 111}) ||
+		payload.Data[1] != (index.SessionUpdate{SessionID: "ses_agent_2", SessionUpdated: 222}) {
+		t.Errorf("agent state data = %+v", payload.Data)
+	}
+
+	// Unauthenticated and ops-token requests are rejected on the agent route.
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{name: "no token"},
+		{name: "ops token", token: testOpsToken},
+	} {
+		resp, body := doRequest(t, ts, http.MethodGet, "/api/v1/agent/state", tc.token, nil)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s status = %d, want 401; body = %s", tc.name, resp.StatusCode, body)
+		}
+		errorMessage(t, body)
+	}
+
+	// Agent token is rejected on ops routes; ops token works on ops routes.
+	resp, body = doRequest(t, ts, http.MethodGet, "/api/v1/sessions", token, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("agent token on ops route status = %d, want 401; body = %s", resp.StatusCode, body)
+	}
+	errorMessage(t, body)
+	resp, body = doRequest(t, ts, http.MethodGet, "/api/v1/sessions", testOpsToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("ops token on ops route status = %d, want 200; body = %s", resp.StatusCode, body)
+	}
+
+	// Machine mode reflects observed push ingest.
+	got, err := s.st.GetMachine(m.MachineID)
+	if err != nil || got.Mode != "push" {
+		t.Errorf("machine mode = %q, err = %v; want push after push ingest", got.Mode, err)
+	}
+}
+
+func TestTokenRevocationRejectsIngest(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	m, err := s.st.AddMachine("revoke-box", "push")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	token, tokenID, err := s.st.CreateToken(m.MachineID)
+	if err != nil {
+		t.Fatalf("CreateToken() error = %v", err)
+	}
+	raw := makeRawDoc(t, testDoc{
+		SessionID: "ses_revoke", ProjectID: "p1", Title: "Revoke", Updated: 1000,
+		Messages: []map[string]any{userMessage("m1", "hello", 900)},
+	})
+	mustIngest(t, ts, token, "revoke-host", raw)
+
+	if err := s.st.RevokeToken(tokenID); err != nil {
+		t.Fatalf("RevokeToken() error = %v", err)
+	}
+	resp, body := doRequest(t, ts, http.MethodPost, "/api/v1/ingest", token, ingestBody("revoke-host", "v0.0.1", raw))
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("revoked token ingest status = %d, want 401; body = %s", resp.StatusCode, body)
+	}
+	errorMessage(t, body)
+
+	resp, body = doRequest(t, ts, http.MethodPost, "/api/v1/ingest", testOpsToken, ingestBody("revoke-host", "v0.0.1", raw))
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("ops token on ingest status = %d, want 401; body = %s", resp.StatusCode, body)
+	}
+	errorMessage(t, body)
+
+	resp, body = doRequest(t, ts, http.MethodGet, "/api/v1/sessions", testOpsToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("ops token on ops route status = %d, want 200; body = %s", resp.StatusCode, body)
+	}
+}
+
+func TestNewValidatesConfig(t *testing.T) {
+	cases := []struct {
+		name      string
+		cfg       Config
+		wantError string
+	}{
+		{
+			name:      "empty api_token",
+			cfg:       Config{DataDir: t.TempDir()},
+			wantError: "api_token",
+		},
+		{
+			name: "empty pull target url",
+			cfg: Config{
+				DataDir:  t.TempDir(),
+				APIToken: testOpsToken,
+				PullTargets: []PullTarget{{
+					Name: "box",
+					URL:  "  ",
+				}},
+			},
+			wantError: "url",
+		},
+		{
+			name: "empty pull target name",
+			cfg: Config{
+				DataDir:  t.TempDir(),
+				APIToken: testOpsToken,
+				PullTargets: []PullTarget{{
+					Name: " ",
+					URL:  "http://box:4096",
+				}},
+			},
+			wantError: "name",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(tc.cfg)
+			if err == nil {
+				t.Fatal("New() error = nil, want validation error")
+			}
+			if !strings.Contains(err.Error(), tc.wantError) {
+				t.Errorf("New() error = %q, want contains %q", err.Error(), tc.wantError)
+			}
+		})
+	}
+}
+
 func TestLargeIngestPreservesRawBytes(t *testing.T) {
 	s := openTestServer(t, newTestConfig(t))
 	ts := startTestHTTP(t, s)
@@ -865,7 +1232,11 @@ func TestUIRootServed(t *testing.T) {
 		t.Errorf("GET / Content-Type = %q, want text/html", ct)
 	}
 	html := string(body)
-	for _, want := range []string{"opencode-sync", "api/v1/sessions"} {
+	for _, want := range []string{
+		"opencode-sync", "api/v1/sessions", "api/v1/stats", "statsGroupBy",
+		"sessionKeyword", "sessionProject", "sessionFrom", "sessionTo",
+		"rename-machine-btn", "/rename", "data-tab=\"stats\"",
+	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("GET / body does not contain %q", want)
 		}

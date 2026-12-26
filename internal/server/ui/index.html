@@ -242,6 +242,7 @@
   <button type="button" data-tab="sessions">会话</button>
   <button type="button" data-tab="detail">会话详情</button>
   <button type="button" data-tab="search">搜索</button>
+  <button type="button" data-tab="stats">统计</button>
 </nav>
 
 <main>
@@ -263,10 +264,11 @@
               <th>状态 / 失败次数</th>
               <th>最后错误</th>
               <th>最近在线</th>
+              <th>操作</th>
             </tr>
           </thead>
           <tbody id="machinesBody">
-            <tr><td colspan="7" class="empty">加载中…</td></tr>
+            <tr><td colspan="8" class="empty">加载中…</td></tr>
           </tbody>
         </table>
       </div>
@@ -280,6 +282,12 @@
       <select id="machineFilter">
         <option value="">全部机器</option>
       </select>
+      <input id="sessionKeyword" type="search" placeholder="标题关键词" aria-label="标题关键词">
+      <input id="sessionProject" type="text" placeholder="Project ID" aria-label="项目 ID">
+      <label for="sessionFrom" class="muted">从</label>
+      <input id="sessionFrom" type="datetime-local" aria-label="起始时间">
+      <label for="sessionTo" class="muted">到</label>
+      <input id="sessionTo" type="datetime-local" aria-label="结束时间">
       <span class="spacer"></span>
       <button type="button" id="refreshSessionsBtn" class="secondary">刷新</button>
     </div>
@@ -331,6 +339,42 @@
       <ul id="searchResults" class="list">
         <li class="empty">输入关键词开始搜索。</li>
       </ul>
+    </div>
+  </section>
+
+  <section id="tab-stats" class="tab">
+    <div class="toolbar">
+      <h2>统计</h2>
+      <label for="statsGroupBy" class="muted">分组</label>
+      <select id="statsGroupBy">
+        <option value="machine">机器</option>
+        <option value="project">项目</option>
+        <option value="model">模型</option>
+      </select>
+      <span class="spacer"></span>
+      <button type="button" id="refreshStatsBtn" class="secondary">刷新</button>
+    </div>
+    <div class="card">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>分组</th>
+              <th>会话数</th>
+              <th>消息数</th>
+              <th>花费 (USD)</th>
+              <th>INPUT</th>
+              <th>OUTPUT</th>
+              <th>REASONING</th>
+              <th>CACHE_READ</th>
+              <th>CACHE_WRITE</th>
+            </tr>
+          </thead>
+          <tbody id="statsBody">
+            <tr><td colspan="9" class="empty">加载中…</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </main>
@@ -467,20 +511,22 @@
   function renderMachines() {
     const tbody = $('machinesBody');
     if (!state.machines.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无机器。</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无机器。</td></tr>';
       return;
     }
     tbody.innerHTML = state.machines.map(function (m) {
       const status = machineStatus(m);
+      const id = esc(m.machine_id || '');
       return '<tr>' +
         '<td>' + esc(m.display_name || '-') + '</td>' +
-        '<td class="mono">' + esc(m.machine_id || '-') + '</td>' +
+        '<td class="mono">' + id + '</td>' +
         '<td>' + esc(m.hostname || '-') + '</td>' +
         '<td>' + esc(m.mode || '-') + '</td>' +
         '<td><span class="status ' + statusClass(status) + '">' + esc(status) + '</span>' +
           ' <span class="muted">/ 失败 ' + esc(m.consecutive_failures || 0) + '</span></td>' +
         '<td>' + esc(m.last_error || '') + '</td>' +
         '<td>' + esc(formatTime(m.last_seen_at)) + '</td>' +
+        '<td><button type="button" class="secondary rename-machine-btn" data-machine-id="' + id + '">改名</button></td>' +
         '</tr>';
     }).join('');
   }
@@ -488,7 +534,7 @@
   async function loadMachines() {
     const tbody = $('machinesBody');
     if (!state.machines.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty">加载中…</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">加载中…</td></tr>';
     }
     try {
       const resp = await apiFetch('/api/v1/machines');
@@ -501,7 +547,7 @@
       updateMachineSelects();
     } catch (err) {
       if (err && err.status === 401) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty">需要有效的 Ops Token。</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="empty">需要有效的 Ops Token。</td></tr>';
       } else {
         showError('加载机器失败：' + (err && err.message ? err.message : String(err)));
       }
@@ -532,12 +578,44 @@
     });
   }
 
+  async function renameMachine(machineId, newName) {
+    const trimmed = (newName || '').trim();
+    if (!trimmed) return;
+    try {
+      await apiFetch('/api/v1/machines/' + encodeURIComponent(machineId) + '/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ display_name: trimmed }),
+      });
+      hideError();
+      await loadMachines();
+      if (state.activeTab === 'sessions') loadSessions();
+    } catch (err) {
+      if (err && err.status === 401) return;
+      showError('改名失败：' + (err && err.message ? err.message : String(err)));
+    }
+  }
+
   async function loadSessions() {
     const tbody = $('sessionsBody');
     tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
     const machine = $('machineFilter').value;
     const params = new URLSearchParams();
     if (machine) params.set('machine', machine);
+    const keyword = $('sessionKeyword').value.trim();
+    if (keyword) params.set('q', keyword);
+    const project = $('sessionProject').value.trim();
+    if (project) params.set('project_id', project);
+    const fromVal = $('sessionFrom').value;
+    if (fromVal) {
+      const ms = new Date(fromVal).getTime();
+      if (!isNaN(ms) && ms >= 0) params.set('from', String(ms));
+    }
+    const toVal = $('sessionTo').value;
+    if (toVal) {
+      const ms = new Date(toVal).getTime();
+      if (!isNaN(ms) && ms >= 0) params.set('to', String(ms));
+    }
     params.set('limit', '100');
     try {
       const resp = await apiFetch('/api/v1/sessions?' + params.toString());
@@ -760,6 +838,44 @@
     }
   }
 
+  async function loadStats() {
+    const tbody = $('statsBody');
+    tbody.innerHTML = '<tr><td colspan="9" class="empty">加载中…</td></tr>';
+    const groupBy = $('statsGroupBy').value || 'machine';
+    try {
+      const resp = await apiFetch('/api/v1/stats?group_by=' + encodeURIComponent(groupBy));
+      const payload = await resp.json();
+      const rows = Array.isArray(payload.data) ? payload.data : [];
+      hideError();
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="9" class="empty">暂无统计数据。</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map(function (r) {
+        const key = groupBy === 'machine' ? machineName(r.key) : (r.key || '-');
+        const cost = Number(r.cost || 0).toFixed(4);
+        return '<tr>' +
+          '<td>' + esc(key) + '</td>' +
+          '<td>' + esc(r.sessions || 0) + '</td>' +
+          '<td>' + esc(r.messages || 0) + '</td>' +
+          '<td>' + esc(cost) + '</td>' +
+          '<td>' + esc(r.tokens_input || 0) + '</td>' +
+          '<td>' + esc(r.tokens_output || 0) + '</td>' +
+          '<td>' + esc(r.tokens_reasoning || 0) + '</td>' +
+          '<td>' + esc(r.tokens_cache_read || 0) + '</td>' +
+          '<td>' + esc(r.tokens_cache_write || 0) + '</td>' +
+          '</tr>';
+      }).join('');
+    } catch (err) {
+      if (err && err.status === 401) {
+        tbody.innerHTML = '<tr><td colspan="9" class="empty">需要有效的 Ops Token。</td></tr>';
+      } else {
+        tbody.innerHTML = '<tr><td colspan="9" class="empty">加载统计失败。</td></tr>';
+        showError('加载统计失败：' + (err && err.message ? err.message : String(err)));
+      }
+    }
+  }
+
   function switchTab(name) {
     state.activeTab = name;
     document.querySelectorAll('nav.tabs button').forEach(function (btn) {
@@ -776,6 +892,12 @@
       }
     } else if (name === 'search' && !state.machines.length) {
       loadMachines();
+    } else if (name === 'stats') {
+      if (!state.machines.length) {
+        loadMachines().then(loadStats);
+      } else {
+        loadStats();
+      }
     }
   }
 
@@ -799,6 +921,8 @@
       loadMachines().then(loadSessions);
     } else if (state.activeTab === 'search') {
       loadMachines();
+    } else if (state.activeTab === 'stats') {
+      loadMachines().then(loadStats);
     } else if (state.activeTab === 'detail' && state.detail) {
       openSession(state.detail.sessionId, state.detail.machineId);
     } else {
@@ -811,8 +935,28 @@
   });
 
   $('refreshMachinesBtn').addEventListener('click', loadMachines);
+  $('machinesBody').addEventListener('click', function (event) {
+    const btn = event.target.closest('.rename-machine-btn');
+    if (!btn) return;
+    const id = btn.getAttribute('data-machine-id');
+    if (!id) return;
+    const current = machineName(id);
+    const next = window.prompt('新的机器显示名', current === id ? '' : current);
+    if (next === null) return;
+    renameMachine(id, next);
+  });
   $('refreshSessionsBtn').addEventListener('click', loadSessions);
   $('machineFilter').addEventListener('change', loadSessions);
+  $('sessionFrom').addEventListener('change', loadSessions);
+  $('sessionTo').addEventListener('change', loadSessions);
+  $('sessionKeyword').addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') { event.preventDefault(); loadSessions(); }
+  });
+  $('sessionProject').addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') { event.preventDefault(); loadSessions(); }
+  });
+  $('refreshStatsBtn').addEventListener('click', loadStats);
+  $('statsGroupBy').addEventListener('change', loadStats);
   $('searchForm').addEventListener('submit', runSearch);
   $('backToSessionsBtn').addEventListener('click', function () { switchTab('sessions'); });
 

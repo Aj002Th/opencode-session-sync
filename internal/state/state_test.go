@@ -389,6 +389,210 @@ func TestResolveMachineOrderAndPrefix(t *testing.T) {
 	}
 }
 
+func TestListTokensExposesNoHash(t *testing.T) {
+	st := newTestState(t)
+	m1, err := st.AddMachine("box-one", "push")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	m2, err := st.AddMachine("box-two", "pull")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	plain1, id1, err := st.CreateToken("box-one")
+	if err != nil {
+		t.Fatalf("CreateToken() error = %v", err)
+	}
+	_, id2, err := st.CreateToken("box-two")
+	if err != nil {
+		t.Fatalf("CreateToken() second error = %v", err)
+	}
+	if err := st.RevokeToken(id1); err != nil {
+		t.Fatalf("RevokeToken() error = %v", err)
+	}
+
+	tokens, err := st.ListTokens("")
+	if err != nil {
+		t.Fatalf("ListTokens() error = %v", err)
+	}
+	if len(tokens) != 2 {
+		t.Fatalf("ListTokens() = %+v, want 2", tokens)
+	}
+	byID := map[string]TokenInfo{}
+	for _, tok := range tokens {
+		byID[tok.TokenID] = tok
+	}
+	if t1 := byID[id1]; t1.MachineID != m1.MachineID || t1.DisplayName != "box-one" || t1.CreatedAt <= 0 || t1.RevokedAt == nil {
+		t.Errorf("token 1 = %+v, want revoked token for box-one", t1)
+	}
+	if t2 := byID[id2]; t2.MachineID != m2.MachineID || t2.DisplayName != "box-two" || t2.RevokedAt != nil {
+		t.Errorf("token 2 = %+v, want active token for box-two", t2)
+	}
+	raw, err := json.Marshal(tokens)
+	if err != nil {
+		t.Fatalf("json.Marshal(tokens) error = %v", err)
+	}
+	if strings.Contains(string(raw), plain1) || strings.Contains(string(raw), "token_hash") {
+		t.Errorf("ListTokens JSON exposes token secret or hash: %s", raw)
+	}
+
+	filtered, err := st.ListTokens("box-two")
+	if err != nil {
+		t.Fatalf("ListTokens(box-two) error = %v", err)
+	}
+	if len(filtered) != 1 || filtered[0].TokenID != id2 {
+		t.Errorf("ListTokens(box-two) = %+v, want only %s", filtered, id2)
+	}
+	if _, err := st.ListTokens("missing-box"); err == nil {
+		t.Error("ListTokens(missing-box) error = nil, want error")
+	}
+}
+
+func TestPullTargetBindingStableAcrossRenameAndRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	m, err := st.BindPullTarget("Web 服务器", "")
+	if err != nil {
+		t.Fatalf("BindPullTarget() error = %v", err)
+	}
+	if m.DisplayName != "Web 服务器" || m.Mode != "pull" {
+		t.Fatalf("bound machine = %+v", m)
+	}
+	again, err := st.BindPullTarget("Web 服务器", "")
+	if err != nil || again.MachineID != m.MachineID {
+		t.Fatalf("second BindPullTarget() = %+v, %v; want id %s", again, err, m.MachineID)
+	}
+	if err := st.RenameMachine(m.MachineID, "Renamed Web"); err != nil {
+		t.Fatalf("RenameMachine() error = %v", err)
+	}
+	resolved, err := st.PullTargetMachine("Web 服务器")
+	if err != nil {
+		t.Fatalf("PullTargetMachine() after rename error = %v", err)
+	}
+	if resolved.MachineID != m.MachineID || resolved.DisplayName != "Renamed Web" {
+		t.Errorf("PullTargetMachine() = %+v, want same id %s with new display name", resolved, m.MachineID)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	st2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen Open() error = %v", err)
+	}
+	defer st2.Close()
+	reopened, err := st2.BindPullTarget("Web 服务器", "")
+	if err != nil {
+		t.Fatalf("BindPullTarget() after reopen error = %v", err)
+	}
+	if reopened.MachineID != m.MachineID || reopened.DisplayName != "Renamed Web" {
+		t.Errorf("reopened binding = %+v, want same id %s / Renamed Web", reopened, m.MachineID)
+	}
+	if _, err := st2.PullTargetMachine("unknown-target"); err == nil {
+		t.Error("PullTargetMachine(unknown) error = nil, want error")
+	}
+}
+
+func TestPullTargetBindingConfigMachineIDAndArchived(t *testing.T) {
+	st := newTestState(t)
+	// Bind by configured machine_id.
+	pre, err := st.AddMachine("pre-registered", "pull")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	bound, err := st.BindPullTarget("target-a", pre.MachineID)
+	if err != nil {
+		t.Fatalf("BindPullTarget(target-a, config id) error = %v", err)
+	}
+	if bound.MachineID != pre.MachineID {
+		t.Errorf("BindPullTarget() id = %q, want %q", bound.MachineID, pre.MachineID)
+	}
+	if _, err := st.BindPullTarget("target-missing", "no-such-id"); err == nil {
+		t.Error("BindPullTarget() unknown config machine id error = nil, want error")
+	}
+
+	// Archived bound target stays bound but reports archived.
+	if err := st.ArchiveMachine(pre.MachineID); err != nil {
+		t.Fatalf("ArchiveMachine() error = %v", err)
+	}
+	archived, err := st.PullTargetMachine("target-a")
+	if err != nil {
+		t.Fatalf("PullTargetMachine(archived) error = %v", err)
+	}
+	if archived.ArchivedAt == nil {
+		t.Errorf("PullTargetMachine(archived) = %+v, want archived_at set", archived)
+	}
+	// Cannot bind a fresh target to an archived machine explicitly.
+	if _, err := st.BindPullTarget("target-b", pre.MachineID); err == nil {
+		t.Error("BindPullTarget() to archived machine error = nil, want error")
+	}
+}
+
+func TestRecordMachineSourceInfersMode(t *testing.T) {
+	st := newTestState(t)
+
+	pushOnly, err := st.AddMachine("push-only", "both")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if err := st.RecordMachineSource(pushOnly.MachineID, "push"); err != nil {
+		t.Fatalf("RecordMachineSource(push) error = %v", err)
+	}
+	got, _ := st.GetMachine(pushOnly.MachineID)
+	if got.Mode != "push" {
+		t.Errorf("push-only mode = %q, want push", got.Mode)
+	}
+
+	pullOnly, err := st.AddMachine("pull-only", "both")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if err := st.RecordMachineSource(pullOnly.MachineID, "pull"); err != nil {
+		t.Fatalf("RecordMachineSource(pull) error = %v", err)
+	}
+	got, _ = st.GetMachine(pullOnly.MachineID)
+	if got.Mode != "pull" {
+		t.Errorf("pull-only mode = %q, want pull", got.Mode)
+	}
+
+	both, err := st.AddMachine("both-box", "pull")
+	if err != nil {
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if err := st.RecordMachineSource(both.MachineID, "pull"); err != nil {
+		t.Fatalf("RecordMachineSource(pull both) error = %v", err)
+	}
+	got, _ = st.GetMachine(both.MachineID)
+	if got.Mode != "pull" {
+		t.Errorf("both after pull mode = %q, want pull", got.Mode)
+	}
+	if err := st.RecordMachineSource(both.MachineID, "push"); err != nil {
+		t.Fatalf("RecordMachineSource(push both) error = %v", err)
+	}
+	got, _ = st.GetMachine(both.MachineID)
+	if got.Mode != "both" {
+		t.Errorf("both after push mode = %q, want both", got.Mode)
+	}
+	// Repeating an observed source is idempotent.
+	if err := st.RecordMachineSource(both.MachineID, "pull"); err != nil {
+		t.Fatalf("RecordMachineSource(repeat) error = %v", err)
+	}
+	got, _ = st.GetMachine(both.MachineID)
+	if got.Mode != "both" {
+		t.Errorf("both after repeat mode = %q, want both", got.Mode)
+	}
+
+	if err := st.RecordMachineSource(both.MachineID, "bogus"); err == nil {
+		t.Error("RecordMachineSource(bogus) error = nil, want error")
+	}
+	if err := st.RecordMachineSource("missing-machine", "push"); err == nil {
+		t.Error("RecordMachineSource(unknown machine) error = nil, want error")
+	}
+}
+
 func TestRecordMachineCheckFailureCounterResets(t *testing.T) {
 	st := newTestState(t)
 	m, err := st.AddMachine("check-box", "pull")

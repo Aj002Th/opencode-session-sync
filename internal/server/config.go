@@ -26,6 +26,7 @@ type Config struct {
 type PullTarget struct {
 	Name             string        `yaml:"name"`
 	URL              string        `yaml:"url"`
+	MachineID        string        `yaml:"machine_id"`
 	OpencodePassword string        `yaml:"opencode_password"`
 	Interval         time.Duration `yaml:"interval"`
 }
@@ -68,6 +69,7 @@ func (d Duration) Duration() time.Duration {
 type rawPullTarget struct {
 	Name             string   `yaml:"name"`
 	URL              string   `yaml:"url"`
+	MachineID        string   `yaml:"machine_id"`
 	OpencodePassword string   `yaml:"opencode_password"`
 	Interval         Duration `yaml:"interval"`
 }
@@ -81,6 +83,7 @@ func (t *PullTarget) UnmarshalYAML(value *yaml.Node) error {
 	}
 	t.Name = raw.Name
 	t.URL = raw.URL
+	t.MachineID = raw.MachineID
 	t.OpencodePassword = raw.OpencodePassword
 	t.Interval = time.Duration(raw.Interval)
 	if t.Interval == 0 {

@@ -60,7 +60,14 @@ func Open(root string) (*Repo, error) {
 	if err := f.Close(); err != nil {
 		return nil, fmt.Errorf("close manifest: %w", err)
 	}
-	return &Repo{root: root}, nil
+	repo := &Repo{root: root}
+	mu := lockFor(repo.manifestPath())
+	mu.Lock()
+	defer mu.Unlock()
+	if _, err := repo.readRecords(); err != nil {
+		return nil, err
+	}
+	return repo, nil
 }
 
 func (r *Repo) manifestPath() string {
@@ -125,11 +132,23 @@ func (r *Repo) Ingest(rec Record, raw []byte) (hash string, duplicate bool, err 
 	if err != nil {
 		return "", false, fmt.Errorf("open manifest for append: %w", err)
 	}
-	if _, err := f.Write(line); err != nil {
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return "", false, fmt.Errorf("stat manifest before append: %w", err)
+	}
+	priorSize := info.Size()
+	rollback := func() {
+		_ = f.Truncate(priorSize)
+		_ = f.Sync()
+	}
+	if _, err := manifestWriteLine(f, line); err != nil {
+		rollback()
 		f.Close()
 		return "", false, fmt.Errorf("append manifest: %w", err)
 	}
 	if err := f.Sync(); err != nil {
+		rollback()
 		f.Close()
 		return "", false, fmt.Errorf("sync manifest: %w", err)
 	}
@@ -137,6 +156,12 @@ func (r *Repo) Ingest(rec Record, raw []byte) (hash string, duplicate bool, err 
 		return "", false, fmt.Errorf("close manifest: %w", err)
 	}
 	return hash, false, nil
+}
+
+// manifestWriteLine is a seam for tests to inject append failures. Production
+// code writes the full line and fsyncs; on failure Ingest truncates back.
+var manifestWriteLine = func(f *os.File, line []byte) (int, error) {
+	return f.Write(line)
 }
 
 // writeObject stores raw at its content-addressed path if that file is absent.
@@ -178,7 +203,19 @@ func (r *Repo) writeObject(hash string, raw []byte) error {
 		os.Remove(tmpName)
 		return fmt.Errorf("rename object into place: %w", err)
 	}
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync object directory: %w", err)
+	}
 	return nil
+}
+
+func syncDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // Get returns the archived bytes for hash.
@@ -210,10 +247,42 @@ func (r *Repo) Records() ([]Record, error) {
 	return r.readRecords()
 }
 
+// readRecords reads and validates the manifest. The caller must hold the
+// manifest lock. A torn trailing line (crash during append) is repaired: invalid
+// partial JSON is truncated back to the previous newline, while a complete JSON
+// record lacking its trailing newline is normalized by appending one. Corrupt
+// lines in the middle still return an error.
 func (r *Repo) readRecords() ([]Record, error) {
-	data, err := os.ReadFile(r.manifestPath())
+	path := r.manifestPath()
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read manifest: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if data[len(data)-1] != '\n' {
+		lastNL := bytes.LastIndexByte(data, '\n')
+		tailStart := lastNL + 1
+		tail := bytes.TrimSpace(data[tailStart:])
+		validTail := false
+		if len(tail) > 0 && tail[0] == '{' {
+			var rec Record
+			if err := json.Unmarshal(tail, &rec); err == nil {
+				validTail = true
+			}
+		}
+		if validTail {
+			if err := appendManifestNewline(path); err != nil {
+				return nil, fmt.Errorf("normalize manifest tail: %w", err)
+			}
+			data = append(data, '\n')
+		} else {
+			if err := truncateManifest(path, int64(tailStart)); err != nil {
+				return nil, fmt.Errorf("recover manifest tail: %w", err)
+			}
+			data = data[:tailStart]
+		}
 	}
 	if len(data) == 0 {
 		return nil, nil
@@ -231,6 +300,38 @@ func (r *Repo) readRecords() ([]Record, error) {
 		records = append(records, rec)
 	}
 	return records, nil
+}
+
+func appendManifestNewline(path string) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write([]byte("\n")); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func truncateManifest(path string, size int64) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := f.Truncate(size); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // Verify checks that every manifest record's object exists and hashes to the

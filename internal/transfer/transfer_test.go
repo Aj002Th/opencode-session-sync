@@ -62,6 +62,35 @@ func TestParseRejectsMissingFields(t *testing.T) {
 	}
 }
 
+func TestParseRejectsMalformedMessageIDs(t *testing.T) {
+	validInfo := `{"id":"ses_1","projectID":"proj_1","location":{"directory":"/tmp/proj"},"time":{"created":1000,"updated":2000}}`
+	tests := []struct {
+		name      string
+		messages  string
+		wantError string
+	}{
+		{name: "non-object string", messages: `["oops"]`, wantError: "must be a JSON object"},
+		{name: "non-object number", messages: `[123]`, wantError: "must be a JSON object"},
+		{name: "non-object null", messages: `[null]`, wantError: "must be a JSON object"},
+		{name: "missing id", messages: `[{"type":"user","text":"hi"}]`, wantError: "missing id"},
+		{name: "empty id", messages: `[{"id":"","type":"user"}]`, wantError: "id must not be empty"},
+		{name: "non-string id", messages: `[{"id":42,"type":"user"}]`, wantError: "id must be a string"},
+		{name: "duplicate id", messages: `[{"id":"msg_1","type":"user"},{"id":"msg_1","type":"assistant"}]`, wantError: "duplicate id"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := `{"info":` + validInfo + `,"messages":` + tt.messages + `}`
+			_, err := Parse([]byte(raw))
+			if err == nil {
+				t.Fatalf("Parse(%s) succeeded, want error", raw)
+			}
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Errorf("Parse error = %q, want it to name %q", err.Error(), tt.wantError)
+			}
+		})
+	}
+}
+
 func TestParseValidDocument(t *testing.T) {
 	raw := []byte(`{
 		"info": {

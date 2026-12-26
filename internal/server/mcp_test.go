@@ -139,6 +139,9 @@ func TestMCPToolsListedAndListSessions(t *testing.T) {
 	if got.SessionID != "ses_mcp_list" || got.MachineID != m.MachineID || got.Title != "MCP 会话标题" {
 		t.Errorf("list_sessions session = %+v", got)
 	}
+	if got.MachineDisplayName != "我的台式机" || got.MachineHostname != "desktop-host" {
+		t.Errorf("list_sessions machine display = %q / %q, want 我的台式机 / desktop-host", got.MachineDisplayName, got.MachineHostname)
+	}
 }
 
 func TestMCPSearchAndStats(t *testing.T) {
@@ -178,6 +181,9 @@ func TestMCPSearchAndStats(t *testing.T) {
 	if hit.SessionID != "ses_mcp_search" || hit.MessageID != "m1" || !strings.Contains(hit.Text, "登录") {
 		t.Errorf("search_messages hit = %+v", hit)
 	}
+	if hit.MachineDisplayName != "我的台式机" || hit.MachineHostname != "desktop-host" {
+		t.Errorf("search_messages machine display = %q / %q, want 我的台式机 / desktop-host", hit.MachineDisplayName, hit.MachineHostname)
+	}
 
 	res = callMCPTool(t, cs, "session_stats", map[string]any{"group_by": "machine"})
 	var statsOut struct {
@@ -190,8 +196,9 @@ func TestMCPSearchAndStats(t *testing.T) {
 		t.Fatalf("session_stats rows = %+v, want 1", statsOut.Rows)
 	}
 	row := statsOut.Rows[0]
-	if row.Key != m.MachineID || row.Sessions != 1 || row.Messages != 2 {
-		t.Errorf("session_stats row = %+v, want machine %s / 1 session / 2 messages", row, m.MachineID)
+	if row.Key != "我的台式机" || row.MachineID != m.MachineID || row.MachineDisplayName != "我的台式机" ||
+		row.Sessions != 1 || row.Messages != 2 {
+		t.Errorf("session_stats row = %+v, want display name 我的台式机 / machine_id %s / 1 session / 2 messages", row, m.MachineID)
 	}
 }
 
@@ -219,10 +226,12 @@ func TestMCPGetSessionRawRoundTrip(t *testing.T) {
 	})
 
 	var out struct {
-		MachineID string          `json:"machine_id"`
-		SessionID string          `json:"session_id"`
-		Hash      string          `json:"hash"`
-		Document  json.RawMessage `json:"document"`
+		MachineID          string          `json:"machine_id"`
+		MachineDisplayName string          `json:"machine_display_name"`
+		MachineHostname    string          `json:"machine_hostname"`
+		SessionID          string          `json:"session_id"`
+		Hash               string          `json:"hash"`
+		Document           json.RawMessage `json:"document"`
 	}
 	structured := mcpStructuredJSON(t, res)
 	if err := json.Unmarshal(structured, &out); err != nil {
@@ -230,6 +239,9 @@ func TestMCPGetSessionRawRoundTrip(t *testing.T) {
 	}
 	if out.MachineID != m.MachineID || out.SessionID != "ses_mcp_raw" || out.Hash != ingested.Hash {
 		t.Errorf("get_session envelope = machine %q session %q hash %q", out.MachineID, out.SessionID, out.Hash)
+	}
+	if out.MachineDisplayName != "我的台式机" || out.MachineHostname != "desktop-host" {
+		t.Errorf("get_session machine display = %q / %q, want 我的台式机 / desktop-host", out.MachineDisplayName, out.MachineHostname)
 	}
 	if len(out.Document) == 0 || string(out.Document) == "null" {
 		t.Fatalf("get_session document is empty: %s", structured)
@@ -255,6 +267,148 @@ func TestMCPGetSessionRawRoundTrip(t *testing.T) {
 	if !errRes.IsError || !strings.Contains(mcpResultText(errRes), "not found") {
 		t.Errorf("get_session missing result = IsError %v, text %q; want tool error mentioning not found",
 			errRes.IsError, mcpResultText(errRes))
+	}
+}
+
+func TestMCPFiltersAndCursorPagination(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	_, token := addMachineWithToken(t, s, "filter-box", "push")
+
+	mustIngest(t, ts, token, "filter-host", makeRawDoc(t, testDoc{
+		SessionID: "ses_1", ProjectID: "p1", Title: "Alpha login", Updated: 1000,
+		Messages: []map[string]any{userMessage("m1", "find alpha", 900)},
+	}))
+	mustIngest(t, ts, token, "filter-host", makeRawDoc(t, testDoc{
+		SessionID: "ses_2", ProjectID: "p1", Title: "Beta login", Updated: 2000,
+		Messages: []map[string]any{userMessage("m1", "find beta", 1900)},
+	}))
+	mustIngest(t, ts, token, "filter-host", makeRawDoc(t, testDoc{
+		SessionID: "ses_3", ProjectID: "p2", Title: "Gamma other", Updated: 3000,
+		Messages: []map[string]any{userMessage("m1", "find gamma", 2900)},
+	}))
+
+	cs := connectMCP(t, ts.URL+"/mcp", testOpsToken)
+	type listOut struct {
+		Sessions   []index.SessionSummary `json:"sessions"`
+		NextCursor string                 `json:"next_cursor"`
+	}
+	decodeList := func(args map[string]any) listOut {
+		t.Helper()
+		res := callMCPTool(t, cs, "list_sessions", args)
+		var out listOut
+		if err := json.Unmarshal(mcpStructuredJSON(t, res), &out); err != nil {
+			t.Fatalf("decode list_sessions output: %v", err)
+		}
+		return out
+	}
+
+	out := decodeList(map[string]any{"project_id": "p1"})
+	if len(out.Sessions) != 2 || out.Sessions[0].SessionID != "ses_2" || out.Sessions[1].SessionID != "ses_1" {
+		t.Errorf("list_sessions project filter = %+v", out.Sessions)
+	}
+	out = decodeList(map[string]any{"query": "Alpha"})
+	if len(out.Sessions) != 1 || out.Sessions[0].SessionID != "ses_1" {
+		t.Errorf("list_sessions query filter = %+v", out.Sessions)
+	}
+	out = decodeList(map[string]any{"from": 1500, "to": 2500})
+	if len(out.Sessions) != 1 || out.Sessions[0].SessionID != "ses_2" {
+		t.Errorf("list_sessions time filter = %+v", out.Sessions)
+	}
+
+	page1 := decodeList(map[string]any{"limit": 2})
+	if len(page1.Sessions) != 2 || page1.Sessions[0].SessionID != "ses_3" || page1.Sessions[1].SessionID != "ses_2" {
+		t.Fatalf("list_sessions page1 = %+v", page1.Sessions)
+	}
+	if page1.NextCursor == "" {
+		t.Fatal("list_sessions page1 next_cursor is empty, want cursor")
+	}
+	page2 := decodeList(map[string]any{"limit": 2, "cursor": page1.NextCursor})
+	if len(page2.Sessions) != 1 || page2.Sessions[0].SessionID != "ses_1" {
+		t.Errorf("list_sessions page2 = %+v", page2.Sessions)
+	}
+	if page2.NextCursor != "" {
+		t.Errorf("list_sessions page2 next_cursor = %q, want empty", page2.NextCursor)
+	}
+
+	type searchOut struct {
+		Hits []index.MessageHit `json:"hits"`
+	}
+	decodeSearch := func(args map[string]any) searchOut {
+		t.Helper()
+		res := callMCPTool(t, cs, "search_messages", args)
+		var out searchOut
+		if err := json.Unmarshal(mcpStructuredJSON(t, res), &out); err != nil {
+			t.Fatalf("decode search_messages output: %v", err)
+		}
+		return out
+	}
+	hits := decodeSearch(map[string]any{"query": "find", "project_id": "p2"})
+	if len(hits.Hits) != 1 || hits.Hits[0].SessionID != "ses_3" || hits.Hits[0].MachineDisplayName != "filter-box" {
+		t.Errorf("search project filter = %+v", hits.Hits)
+	}
+	hits = decodeSearch(map[string]any{"query": "find", "from": 1500, "to": 2500})
+	if len(hits.Hits) != 1 || hits.Hits[0].SessionID != "ses_2" {
+		t.Errorf("search time filter = %+v", hits.Hits)
+	}
+	hits = decodeSearch(map[string]any{"query": "  find  "})
+	if len(hits.Hits) != 3 {
+		t.Errorf("search trimmed query hits = %d, want 3", len(hits.Hits))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		tool string
+	}{
+		{name: "negative limit", tool: "list_sessions", args: map[string]any{"limit": -1}},
+		{name: "negative from", tool: "list_sessions", args: map[string]any{"from": -1}},
+		{name: "bad cursor", tool: "list_sessions", args: map[string]any{"cursor": "not-a-cursor"}},
+		{name: "negative search to", tool: "search_messages", args: map[string]any{"query": "find", "to": -1}},
+	} {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+		if err != nil {
+			t.Fatalf("%s protocol error = %v", tc.name, err)
+		}
+		if !res.IsError {
+			t.Errorf("%s result IsError = false, want tool error", tc.name)
+		}
+	}
+}
+
+func TestMCPSearchSnippetBounded(t *testing.T) {
+	s := openTestServer(t, newTestConfig(t))
+	ts := startTestHTTP(t, s)
+	_, token := addMachineWithToken(t, s, "snippet-box", "push")
+
+	longText := strings.Repeat("wrapper-", 100) + "needle登录" + strings.Repeat("tail-", 100)
+	mustIngest(t, ts, token, "snippet-host", makeRawDoc(t, testDoc{
+		SessionID: "ses_snippet", ProjectID: "p1", Title: "Snippet", Updated: 4000,
+		Messages: []map[string]any{userMessage("m1", longText, 3900)},
+	}))
+
+	cs := connectMCP(t, ts.URL+"/mcp", testOpsToken)
+	res := callMCPTool(t, cs, "search_messages", map[string]any{"query": "  needle登录  "})
+	var out struct {
+		Hits []index.MessageHit `json:"hits"`
+	}
+	if err := json.Unmarshal(mcpStructuredJSON(t, res), &out); err != nil {
+		t.Fatalf("decode search_messages output: %v", err)
+	}
+	if len(out.Hits) != 1 {
+		t.Fatalf("hits = %+v, want 1", out.Hits)
+	}
+	snippet := out.Hits[0].Text
+	if got := len([]rune(snippet)); got > 246 {
+		t.Errorf("MCP snippet length = %d runes, want bounded <= 246", got)
+	}
+	if !strings.Contains(snippet, "needle登录") {
+		t.Errorf("MCP snippet = %q, want query context", snippet)
+	}
+	if snippet == longText {
+		t.Error("MCP search_messages returned full message text instead of a snippet")
 	}
 }
 

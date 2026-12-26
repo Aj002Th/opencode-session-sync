@@ -96,6 +96,7 @@ func newSessionsCmd(opts *options, stdout io.Writer) *cobra.Command {
 	sessionsCmd := &cobra.Command{
 		Use:   "sessions",
 		Short: "List, search, and show archived sessions on a server",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return cmd.Help()
 		},

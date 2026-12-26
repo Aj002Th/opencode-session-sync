@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -288,7 +290,7 @@ func TestIngestLargeDocument(t *testing.T) {
 			b.WriteByte(',')
 		}
 		b.WriteString(`{"id":"msg_`)
-		b.WriteString(string(rune('a' + i%26)))
+		b.WriteString(strconv.Itoa(i))
 		b.WriteString(`","type":"user","text":"`)
 		b.WriteString(chunk)
 		b.WriteString(`"}`)
@@ -326,5 +328,195 @@ func TestIngestLargeDocument(t *testing.T) {
 	var line map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(data), &line); err != nil {
 		t.Fatalf("manifest line invalid JSON: %v", err)
+	}
+}
+
+func TestTornManifestTailRecovery(t *testing.T) {
+	t.Run("records recovers partial tail then ingest and verify succeed", func(t *testing.T) {
+		repo := newTestRepo(t)
+		rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+		if _, _, err := repo.Ingest(rec, validRaw("ses_1", "first")); err != nil {
+			t.Fatalf("first Ingest() error = %v", err)
+		}
+		manifestPath := filepath.Join(repo.root, "manifest.jsonl")
+		f, err := os.OpenFile(manifestPath, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatalf("open manifest: %v", err)
+		}
+		if _, err := f.WriteString(`{"hash":"deadbeef`); err != nil {
+			f.Close()
+			t.Fatalf("append torn tail: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close manifest: %v", err)
+		}
+
+		records, err := repo.Records()
+		if err != nil {
+			t.Fatalf("Records() after torn tail error = %v", err)
+		}
+		if len(records) != 1 || records[0].SessionID != "ses_1" {
+			t.Fatalf("Records() = %+v, want the one complete record", records)
+		}
+		data, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatalf("read manifest: %v", err)
+		}
+		if len(data) == 0 || data[len(data)-1] != '\n' || bytes.Contains(data, []byte("deadbeef")) {
+			t.Errorf("manifest not truncated cleanly: %q", data)
+		}
+
+		rec2 := rec
+		rec2.SessionID = "ses_2"
+		if _, _, err := repo.Ingest(rec2, validRaw("ses_2", "second")); err != nil {
+			t.Fatalf("Ingest() after torn tail error = %v", err)
+		}
+		records, err = repo.Records()
+		if err != nil {
+			t.Fatalf("Records() final error = %v", err)
+		}
+		if len(records) != 2 {
+			t.Errorf("len(Records()) = %d, want 2", len(records))
+		}
+		if err := repo.Verify(); err != nil {
+			t.Errorf("Verify() error = %v", err)
+		}
+	})
+
+	t.Run("open recovers partial tail", func(t *testing.T) {
+		root := t.TempDir()
+		repo, err := Open(root)
+		if err != nil {
+			t.Fatalf("Open() error = %v", err)
+		}
+		rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+		if _, _, err := repo.Ingest(rec, validRaw("ses_1", "first")); err != nil {
+			t.Fatalf("Ingest() error = %v", err)
+		}
+		manifestPath := filepath.Join(root, "manifest.jsonl")
+		f, err := os.OpenFile(manifestPath, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatalf("open manifest: %v", err)
+		}
+		if _, err := f.WriteString(`{"partial`); err != nil {
+			f.Close()
+			t.Fatalf("append torn tail: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close manifest: %v", err)
+		}
+
+		reopened, err := Open(root)
+		if err != nil {
+			t.Fatalf("re-open after torn tail error = %v", err)
+		}
+		records, err := reopened.Records()
+		if err != nil || len(records) != 1 {
+			t.Fatalf("Records() after reopen = %+v, %v; want 1 record", records, err)
+		}
+		if err := reopened.Verify(); err != nil {
+			t.Errorf("Verify() after reopen error = %v", err)
+		}
+	})
+
+	t.Run("valid json tail without newline is normalized", func(t *testing.T) {
+		repo := newTestRepo(t)
+		rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+		hash, _, err := repo.Ingest(rec, validRaw("ses_1", "first"))
+		if err != nil {
+			t.Fatalf("Ingest() error = %v", err)
+		}
+		manifestPath := filepath.Join(repo.root, "manifest.jsonl")
+		info, err := os.Stat(manifestPath)
+		if err != nil {
+			t.Fatalf("stat manifest: %v", err)
+		}
+		if err := os.Truncate(manifestPath, info.Size()-1); err != nil {
+			t.Fatalf("strip trailing newline: %v", err)
+		}
+
+		records, err := repo.Records()
+		if err != nil {
+			t.Fatalf("Records() error = %v", err)
+		}
+		if len(records) != 1 || records[0].Hash != hash {
+			t.Fatalf("Records() = %+v, want record hash %s", records, hash)
+		}
+		data, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatalf("read manifest: %v", err)
+		}
+		if len(data) == 0 || data[len(data)-1] != '\n' {
+			t.Errorf("manifest tail not normalized with newline: %q", data)
+		}
+	})
+
+	t.Run("middle corrupt line still errors", func(t *testing.T) {
+		repo := newTestRepo(t)
+		rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+		if _, _, err := repo.Ingest(rec, validRaw("ses_1", "first")); err != nil {
+			t.Fatalf("Ingest() error = %v", err)
+		}
+		manifestPath := filepath.Join(repo.root, "manifest.jsonl")
+		data, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatalf("read manifest: %v", err)
+		}
+		corrupt := append(append(append([]byte(nil), data...), []byte("not json\n")...), data...)
+		if err := os.WriteFile(manifestPath, corrupt, 0o644); err != nil {
+			t.Fatalf("write corrupt manifest: %v", err)
+		}
+		if _, err := repo.Records(); err == nil {
+			t.Fatal("Records() with middle corrupt line succeeded, want error")
+		} else if !strings.Contains(err.Error(), "manifest line 2") {
+			t.Errorf("Records() error = %q, want manifest line 2", err.Error())
+		}
+	})
+}
+
+func TestAppendFailureTruncatesManifest(t *testing.T) {
+	repo := newTestRepo(t)
+	rec := Record{SessionID: "ses_1", MachineID: "machine-a", ProjectID: "proj_1", Directory: "/tmp/proj", SessionUpdated: 2000, ExportedAt: 100, Source: "pull"}
+	if _, _, err := repo.Ingest(rec, validRaw("ses_1", "first")); err != nil {
+		t.Fatalf("first Ingest() error = %v", err)
+	}
+	manifestPath := filepath.Join(repo.root, "manifest.jsonl")
+	before, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest before: %v", err)
+	}
+
+	orig := manifestWriteLine
+	t.Cleanup(func() { manifestWriteLine = orig })
+	manifestWriteLine = func(f *os.File, line []byte) (int, error) {
+		n, _ := f.Write(line[:8])
+		return n, errors.New("injected write failure")
+	}
+	rec2 := rec
+	rec2.SessionID = "ses_2"
+	if _, _, err := repo.Ingest(rec2, validRaw("ses_2", "second")); err == nil {
+		t.Fatal("Ingest() with injected write failure succeeded, want error")
+	}
+	manifestWriteLine = orig
+
+	after, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest after: %v", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Errorf("manifest after failed append = %q, want unchanged %q", after, before)
+	}
+	records, err := repo.Records()
+	if err != nil {
+		t.Fatalf("Records() after failed append error = %v", err)
+	}
+	if len(records) != 1 {
+		t.Errorf("len(Records()) after failed append = %d, want 1", len(records))
+	}
+	if _, _, err := repo.Ingest(rec2, validRaw("ses_2", "second")); err != nil {
+		t.Fatalf("Ingest() retry error = %v", err)
+	}
+	if err := repo.Verify(); err != nil {
+		t.Errorf("Verify() after retry error = %v", err)
 	}
 }

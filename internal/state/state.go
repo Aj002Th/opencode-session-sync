@@ -55,6 +55,17 @@ var schemaStatements = []string{
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_machines_active_display_name
 		ON machines(display_name COLLATE NOCASE) WHERE archived_at IS NULL`,
 	`CREATE INDEX IF NOT EXISTS idx_machines_hostname ON machines(hostname)`,
+	`CREATE TABLE IF NOT EXISTS pull_targets (
+		target_name TEXT PRIMARY KEY,
+		machine_id TEXT NOT NULL REFERENCES machines(machine_id),
+		created_at INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_pull_targets_machine ON pull_targets(machine_id)`,
+	`CREATE TABLE IF NOT EXISTS machine_sources (
+		machine_id TEXT NOT NULL REFERENCES machines(machine_id),
+		source TEXT NOT NULL,
+		PRIMARY KEY (machine_id, source)
+	)`,
 	`CREATE TABLE IF NOT EXISTS agent_tokens (
 		token_id TEXT PRIMARY KEY,
 		machine_id TEXT NOT NULL REFERENCES machines(machine_id),
@@ -449,6 +460,66 @@ func (s *State) ArchiveMachine(ref string) error {
 	return nil
 }
 
+// PullTargetMachine returns the machine bound to a configured pull target
+// name. Bindings are stable across display-name renames and server restarts.
+func (s *State) PullTargetMachine(targetName string) (Machine, error) {
+	targetName = strings.TrimSpace(targetName)
+	if targetName == "" {
+		return Machine{}, fmt.Errorf("pull target name must not be empty")
+	}
+	var machineID string
+	err := s.db.QueryRow(`SELECT machine_id FROM pull_targets WHERE target_name = ?`, targetName).Scan(&machineID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Machine{}, fmt.Errorf("pull target %q has no machine binding", targetName)
+	}
+	if err != nil {
+		return Machine{}, fmt.Errorf("lookup pull target %q: %w", targetName, err)
+	}
+	return s.GetMachine(machineID)
+}
+
+// BindPullTarget resolves or creates a stable machine binding for targetName.
+// If a binding already exists it is returned unchanged; otherwise configMachineID
+// is used when supplied, or an active machine named targetName is ensured.
+func (s *State) BindPullTarget(targetName, configMachineID string) (Machine, error) {
+	targetName = strings.TrimSpace(targetName)
+	if targetName == "" {
+		return Machine{}, fmt.Errorf("pull target name must not be empty")
+	}
+	var boundID string
+	err := s.db.QueryRow(`SELECT machine_id FROM pull_targets WHERE target_name = ?`, targetName).Scan(&boundID)
+	if err == nil {
+		return s.GetMachine(boundID)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Machine{}, fmt.Errorf("lookup pull target %q: %w", targetName, err)
+	}
+
+	configMachineID = strings.TrimSpace(configMachineID)
+	var m Machine
+	if configMachineID != "" {
+		m, err = s.GetMachine(configMachineID)
+		if err != nil {
+			return Machine{}, fmt.Errorf("pull target %q: %w", targetName, err)
+		}
+	} else {
+		m, err = s.EnsureMachine(targetName, "pull")
+		if err != nil {
+			return Machine{}, fmt.Errorf("ensure pull target %q: %w", targetName, err)
+		}
+	}
+	if m.ArchivedAt != nil {
+		return Machine{}, fmt.Errorf("pull target %q: machine %q is archived", targetName, m.DisplayName)
+	}
+	if _, err := s.db.Exec(
+		`INSERT OR IGNORE INTO pull_targets(target_name, machine_id, created_at) VALUES (?, ?, ?)`,
+		targetName, m.MachineID, time.Now().UnixMilli(),
+	); err != nil {
+		return Machine{}, fmt.Errorf("bind pull target %q: %w", targetName, err)
+	}
+	return s.GetMachine(m.MachineID)
+}
+
 func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
@@ -508,6 +579,60 @@ func (s *State) RevokeToken(tokenID string) error {
 		return fmt.Errorf("revoke token: %w", err)
 	}
 	return nil
+}
+
+// TokenInfo is the safe, user-facing view of an agent token. It never exposes
+// the token hash or plaintext.
+type TokenInfo struct {
+	TokenID     string `json:"token_id"`
+	MachineID   string `json:"machine_id"`
+	DisplayName string `json:"display_name"`
+	CreatedAt   int64  `json:"created_at"`
+	RevokedAt   *int64 `json:"revoked_at"`
+}
+
+// ListTokens lists agent tokens, optionally filtered by machine reference. The
+// returned rows expose metadata only, never token_hash.
+func (s *State) ListTokens(machineRef string) ([]TokenInfo, error) {
+	query := `SELECT t.token_id, t.machine_id, m.display_name, t.created_at, t.revoked_at
+		FROM agent_tokens t
+		JOIN machines m ON m.machine_id = t.machine_id`
+	var args []any
+	if ref := strings.TrimSpace(machineRef); ref != "" {
+		m, err := s.ResolveMachine(ref)
+		if err != nil {
+			return nil, err
+		}
+		query += ` WHERE t.machine_id = ?`
+		args = append(args, m.MachineID)
+	}
+	query += ` ORDER BY t.created_at, t.token_id`
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list tokens: %w", err)
+	}
+	defer rows.Close()
+
+	tokens := []TokenInfo{}
+	for rows.Next() {
+		var (
+			t       TokenInfo
+			revoked sql.NullInt64
+		)
+		if err := rows.Scan(&t.TokenID, &t.MachineID, &t.DisplayName, &t.CreatedAt, &revoked); err != nil {
+			return nil, fmt.Errorf("scan token: %w", err)
+		}
+		if revoked.Valid {
+			v := revoked.Int64
+			t.RevokedAt = &v
+		}
+		tokens = append(tokens, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate tokens: %w", err)
+	}
+	return tokens, nil
 }
 
 // VerifyAgentToken maps a plaintext token to its machine_id, rejecting unknown,
@@ -572,6 +697,55 @@ func (s *State) RecordMachineCheck(machineID, hostname, version string, ok bool,
 		errMsg, hostname, hostname, version, version, machineID,
 	); err != nil {
 		return fmt.Errorf("record machine check: %w", err)
+	}
+	return nil
+}
+
+// RecordMachineSource observes a successful ingest from source ("pull" or
+// "push") for machineID and updates the machine's mode from the set of sources
+// actually seen (pull, push, or both).
+func (s *State) RecordMachineSource(machineID, source string) error {
+	source = strings.TrimSpace(source)
+	if source != "pull" && source != "push" {
+		return fmt.Errorf("invalid machine source %q: must be pull or push", source)
+	}
+	if _, err := s.GetMachine(machineID); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin source transaction: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
+		`INSERT OR IGNORE INTO machine_sources(machine_id, source) VALUES (?, ?)`,
+		machineID, source,
+	); err != nil {
+		return fmt.Errorf("record machine source: %w", err)
+	}
+	var seenPull, seenPush int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM machine_sources WHERE machine_id = ? AND source = 'pull'`, machineID,
+	).Scan(&seenPull); err != nil {
+		return fmt.Errorf("query pull source: %w", err)
+	}
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM machine_sources WHERE machine_id = ? AND source = 'push'`, machineID,
+	).Scan(&seenPush); err != nil {
+		return fmt.Errorf("query push source: %w", err)
+	}
+	mode := "push"
+	switch {
+	case seenPull > 0 && seenPush > 0:
+		mode = "both"
+	case seenPull > 0:
+		mode = "pull"
+	}
+	if _, err := tx.Exec(`UPDATE machines SET mode = ? WHERE machine_id = ?`, mode, machineID); err != nil {
+		return fmt.Errorf("update machine mode: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit machine source: %w", err)
 	}
 	return nil
 }

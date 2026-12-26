@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -25,7 +24,8 @@ func openState(dataDir string) (*state.State, error) {
 func newMachinesCmd(opts *options, stdout io.Writer) *cobra.Command {
 	machinesCmd := &cobra.Command{
 		Use:   "machines",
-		Short: "Manage registered machines",
+		Short: "Manage registered machines (default: list)",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return cmd.Help()
 		},
@@ -58,7 +58,7 @@ func newMachinesCmd(opts *options, stdout io.Writer) *cobra.Command {
 		},
 	}
 	addCmd.Flags().StringVar(&addName, "name", "", "machine display name (required)")
-	addCmd.Flags().StringVar(&addMode, "mode", "both", "collection mode: pull, push, or both")
+	addCmd.Flags().StringVar(&addMode, "mode", "push", "collection mode: pull, push, or both (observed ingest updates it automatically)")
 
 	renameCmd := &cobra.Command{
 		Use:   "rename <machine> <new-name>",
@@ -116,7 +116,7 @@ func newMachinesCmd(opts *options, stdout io.Writer) *cobra.Command {
 			for _, m := range machines {
 				lastSeen := "-"
 				if m.LastSeenAt != nil {
-					lastSeen = strconv.FormatInt(*m.LastSeenAt, 10)
+					lastSeen = formatMillis(*m.LastSeenAt)
 				}
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 					m.DisplayName,
@@ -132,6 +132,7 @@ func newMachinesCmd(opts *options, stdout io.Writer) *cobra.Command {
 		},
 	}
 	listCmd.Flags().BoolVar(&listAll, "all", false, "include archived machines")
+	machinesCmd.RunE = listCmd.RunE
 
 	machinesCmd.AddCommand(addCmd, renameCmd, archiveCmd, listCmd)
 	return machinesCmd
@@ -154,6 +155,7 @@ func newTokensCmd(opts *options, stdout io.Writer) *cobra.Command {
 	tokensCmd := &cobra.Command{
 		Use:   "tokens",
 		Short: "Manage agent tokens",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return cmd.Help()
 		},
@@ -184,7 +186,60 @@ func newTokensCmd(opts *options, stdout io.Writer) *cobra.Command {
 	}
 	createCmd.Flags().StringVar(&machine, "machine", "", "machine name, hostname, or id (required)")
 
-	tokensCmd.AddCommand(createCmd)
+	var listMachine string
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List agent token metadata (never prints token secrets)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := openState(opts.dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			tokens, err := st.ListTokens(listMachine)
+			if err != nil {
+				return err
+			}
+			tw := newTabWriter(stdout)
+			fmt.Fprintln(tw, "TOKEN_ID\tMACHINE_ID\tMACHINE_NAME\tCREATED_AT\tREVOKED_AT")
+			for _, tok := range tokens {
+				revoked := "-"
+				if tok.RevokedAt != nil {
+					revoked = formatMillis(*tok.RevokedAt)
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+					tok.TokenID, tok.MachineID, tok.DisplayName,
+					formatMillis(tok.CreatedAt), revoked)
+			}
+			return tw.Flush()
+		},
+	}
+	listCmd.Flags().StringVar(&listMachine, "machine", "", "filter by machine name, hostname, or id")
+
+	revokeCmd := &cobra.Command{
+		Use:   "revoke <token-id>",
+		Short: "Revoke an agent token",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			tokenID := strings.TrimSpace(args[0])
+			if tokenID == "" {
+				return fmt.Errorf("token id must not be empty")
+			}
+			st, err := openState(opts.dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			if err := st.RevokeToken(tokenID); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "revoked token %s\n", tokenID)
+			return nil
+		},
+	}
+
+	tokensCmd.AddCommand(createCmd, listCmd, revokeCmd)
 	return tokensCmd
 }
 
@@ -192,6 +247,7 @@ func newRepoCmd(opts *options, stdout io.Writer) *cobra.Command {
 	repoCmd := &cobra.Command{
 		Use:   "repo",
 		Short: "Verify and rebuild the local archive repository",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return cmd.Help()
 		},

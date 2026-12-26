@@ -23,9 +23,12 @@ func (s *Server) PullOnce(ctx context.Context, target PullTarget) (ingested int,
 // the target's machine and stops at the first error, returning any sessions
 // already ingested during this pass.
 func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *opencode.Client) (int, error) {
-	machine, err := s.st.ResolveMachine(target.Name)
+	machine, err := s.st.PullTargetMachine(target.Name)
 	if err != nil {
 		return 0, fmt.Errorf("pull %s: resolve machine: %w", target.Name, err)
+	}
+	if machine.ArchivedAt != nil {
+		return 0, fmt.Errorf("pull %s: machine %q is archived; unarchive or remove the pull target", target.Name, machine.DisplayName)
 	}
 
 	info, err := cl.Info(ctx)
@@ -92,6 +95,9 @@ func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *open
 		}
 		rec.Hash = hash
 		if err := s.idx.Apply(rec, raw); err != nil {
+			return fail(ingested, err)
+		}
+		if err := s.st.RecordMachineSource(machine.MachineID, "pull"); err != nil {
 			return fail(ingested, err)
 		}
 		ingested++

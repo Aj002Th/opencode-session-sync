@@ -242,6 +242,98 @@ func TestRestoreConflictExitsNonZero(t *testing.T) {
 	}
 }
 
+func makeRawDocWithParent(t *testing.T, sessionID, parentID, title string, updated int64) []byte {
+	t.Helper()
+	info := map[string]any{
+		"id":        sessionID,
+		"parentID":  parentID,
+		"projectID": "proj",
+		"title":     title,
+		"model":     map[string]any{"id": "claude", "providerID": "anthropic"},
+		"time":      map[string]any{"created": updated - 10, "updated": updated},
+		"location":  map[string]any{"directory": "/work/proj"},
+	}
+	raw, err := json.Marshal(map[string]any{"info": info, "messages": []map[string]any{}})
+	if err != nil {
+		t.Fatalf("marshal doc: %v", err)
+	}
+	return raw
+}
+
+func TestRestorePrintsTargetReturnedSummary(t *testing.T) {
+	rawDoc := makeRawDocWithParent(t, "ses_1", "ses_parent", "恢复会话", 1700000000000)
+	summary := map[string]any{"machine_id": "m1", "session_id": "ses_1", "title": "恢复会话", "directory": "/work/proj"}
+	audit := &restoreAuditRecorder{}
+	syncSrv := newFakeSyncServer(t, rawDoc, summary, audit)
+
+	ocSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/experimental/session/import" {
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"data":{"id":"ses_1","title":"恢复后的标题","parentID":"ses_parent"}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ocSrv.Close()
+
+	code, out, errOut := runCLI(t,
+		"--data-dir", t.TempDir(),
+		"--server", syncSrv.URL, "--token", "ops-token",
+		"restore", "ses_1", "--to", ocSrv.URL, "--password", "pw",
+	)
+	if code != 0 {
+		t.Fatalf("restore exit = %d, stderr = %q", code, errOut)
+	}
+	for _, want := range []string{
+		"restored ses_1",
+		"target_id: ses_1",
+		"target_title: 恢复后的标题",
+		"target_parent_id: ses_parent",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("restore stdout = %q, want contains %q", out, want)
+		}
+	}
+}
+
+func TestRestoreParentMissingHint(t *testing.T) {
+	rawDoc := makeRawDocWithParent(t, "ses_child", "ses_parent_missing", "子会话", 1700000000000)
+	summary := map[string]any{"machine_id": "m1", "session_id": "ses_1", "directory": "/work/proj"}
+	audit := &restoreAuditRecorder{}
+	syncSrv := newFakeSyncServer(t, rawDoc, summary, audit)
+
+	ocSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/experimental/session/import" {
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"_tag":"BadRequest","message":"parent session not found"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ocSrv.Close()
+
+	code, out, errOut := runCLI(t,
+		"--data-dir", t.TempDir(),
+		"--server", syncSrv.URL, "--token", "ops-token",
+		"restore", "ses_1", "--to", ocSrv.URL, "--password", "pw",
+	)
+	if code == 0 {
+		t.Fatalf("restore with missing parent exit = 0, want non-zero; stdout = %q", out)
+	}
+	for _, want := range []string{"ses_parent_missing", "parent session", "must be restored first"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("restore stderr = %q, want contains %q", errOut, want)
+		}
+	}
+	reqs := audit.requests()
+	if len(reqs) != 1 || reqs[0].Result == "ok" || !strings.Contains(reqs[0].Result, "parent") {
+		t.Errorf("audit requests = %+v, want error record for parent failure", reqs)
+	}
+}
+
 func TestRestoreAmbiguousMachineFromServer(t *testing.T) {
 	audit := &restoreAuditRecorder{}
 	syncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

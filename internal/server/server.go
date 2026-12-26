@@ -35,10 +35,28 @@ const machineIDKey contextKey = iota
 
 // New opens the archive, index, and state stores under cfg.DataDir, ensures
 // every configured pull target has a machine record, and builds the router.
+func validateConfig(cfg Config) error {
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return fmt.Errorf("data_dir must not be empty")
+	}
+	if strings.TrimSpace(cfg.APIToken) == "" {
+		return fmt.Errorf("api_token must not be empty")
+	}
+	for i, target := range cfg.PullTargets {
+		if strings.TrimSpace(target.Name) == "" {
+			return fmt.Errorf("pull target %d: name must not be empty", i)
+		}
+		if strings.TrimSpace(target.URL) == "" {
+			return fmt.Errorf("pull target %q: url must not be empty", target.Name)
+		}
+	}
+	return nil
+}
+
 func New(cfg Config) (*Server, error) {
 	cfg = normalizeConfig(cfg)
-	if strings.TrimSpace(cfg.DataDir) == "" {
-		return nil, fmt.Errorf("data_dir must not be empty")
+	if err := validateConfig(cfg); err != nil {
+		return nil, err
 	}
 	repo, err := archive.Open(cfg.DataDir)
 	if err != nil {
@@ -54,10 +72,10 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("open state: %w", err)
 	}
 	for _, target := range cfg.PullTargets {
-		if _, err := st.EnsureMachine(target.Name, "pull"); err != nil {
+		if _, err := st.BindPullTarget(target.Name, target.MachineID); err != nil {
 			_ = idx.Close()
 			_ = st.Close()
-			return nil, fmt.Errorf("ensure pull target %q: %w", target.Name, err)
+			return nil, fmt.Errorf("bind pull target %q: %w", target.Name, err)
 		}
 	}
 
@@ -97,6 +115,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /{$}", s.handleUI)
 	s.mux.HandleFunc("POST /api/v1/ingest", s.requireAgent(s.handleIngest))
 	s.mux.HandleFunc("GET /api/v1/machines", s.requireOps(s.handleMachines))
+	s.mux.HandleFunc("POST /api/v1/machines/{ref}/rename", s.requireOps(s.handleRenameMachine))
+	s.mux.HandleFunc("GET /api/v1/agent/state", s.requireAgent(s.handleAgentState))
 	s.mux.HandleFunc("GET /api/v1/sessions", s.requireOps(s.handleSessions))
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}", s.requireOps(s.handleSession))
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/raw", s.requireOps(s.handleSessionRaw))
@@ -127,7 +147,13 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	if ln == nil {
 		return fmt.Errorf("serve: nil listener")
 	}
-	srv := &http.Server{Handler: s.Handler()}
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
 	s.httpSrv = srv
 	errCh := make(chan error, 1)
 	go func() {

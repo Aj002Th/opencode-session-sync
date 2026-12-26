@@ -65,6 +65,12 @@ func (f *fakeOpenCode) addSession(t *testing.T, id string, updated int64) {
 	f.sessions = append(f.sessions, fakeSession{id: id, updated: updated, raw: makeSessionRaw(t, id, updated)})
 }
 
+func (f *fakeOpenCode) exportCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.exportCalls
+}
+
 func (f *fakeOpenCode) updateSession(t *testing.T, id string, updated int64) {
 	t.Helper()
 	f.mu.Lock()
@@ -162,11 +168,13 @@ type ingestCall struct {
 }
 
 type fakeSync struct {
-	mu         sync.Mutex
-	calls      []ingestCall
-	failStatus int
-	failOnCall int // 0 means fail every call when failStatus is set
-	server     *httptest.Server
+	mu            sync.Mutex
+	calls         []ingestCall
+	failStatus    int
+	failOnCall    int // 0 means fail every call when failStatus is set
+	serverUpdates map[string]int64
+	stateStatus   int
+	server        *httptest.Server
 }
 
 func newFakeSync(t *testing.T) *fakeSync {
@@ -184,6 +192,18 @@ func (f *fakeSync) setFail(status int, onCall int) {
 	f.failOnCall = onCall
 }
 
+func (f *fakeSync) setServerState(updates map[string]int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serverUpdates = updates
+}
+
+func (f *fakeSync) setStateStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stateStatus = status
+}
+
 func (f *fakeSync) snapshot() []ingestCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -193,6 +213,33 @@ func (f *fakeSync) snapshot() []ingestCall {
 }
 
 func (f *fakeSync) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/v1/agent/state" && r.Method == http.MethodGet {
+		if r.Header.Get("Authorization") != "Bearer secret-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"unauthorized"}`)
+			return
+		}
+		f.mu.Lock()
+		status := f.stateStatus
+		updates := make(map[string]int64, len(f.serverUpdates))
+		for id, updated := range f.serverUpdates {
+			updates[id] = updated
+		}
+		f.mu.Unlock()
+		if status != 0 && status != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"error":"injected state failure"}`)
+			return
+		}
+		data := make([]map[string]any, 0, len(updates))
+		for id, updated := range updates {
+			data = append(data, map[string]any{"session_id": id, "session_updated": updated})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		return
+	}
 	if r.URL.Path != "/api/v1/ingest" || r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(w, `{"error":"not found"}`)
@@ -369,6 +416,104 @@ func TestRunOncePushesOnlyChanged(t *testing.T) {
 	if state["ses_1"] != 3000 || state["ses_2"] != 2000 {
 		t.Fatalf("state after bump = %v, want ses_1=3000 ses_2=2000", state)
 	}
+}
+
+func TestRunOnceReconcilesServerState(t *testing.T) {
+	t.Run("same server state suppresses push and persists merged state", func(t *testing.T) {
+		oc := newFakeOpenCode(t, nil)
+		oc.addSession(t, "ses_1", 1000)
+		oc.addSession(t, "ses_2", 2000)
+		sync := newFakeSync(t)
+		sync.setServerState(map[string]int64{"ses_1": 1000, "ses_2": 2000})
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		pushed, err := a.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if pushed != 0 {
+			t.Fatalf("RunOnce() pushed = %d, want 0 with fresh local state and same server updates", pushed)
+		}
+		if got := len(sync.snapshot()); got != 0 {
+			t.Fatalf("ingest calls = %d, want 0", got)
+		}
+		if got := oc.exportCallCount(); got != 0 {
+			t.Fatalf("export calls = %d, want 0", got)
+		}
+		state := readStateFile(t, cfg.StateFile)
+		if state["ses_1"] != 1000 || state["ses_2"] != 2000 {
+			t.Fatalf("reconciled state file = %v, want ses_1=1000 ses_2=2000", state)
+		}
+
+		// Only the session newer than both server and local state is pushed.
+		oc.updateSession(t, "ses_2", 3000)
+		pushed, err = a.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("second RunOnce() error = %v", err)
+		}
+		if pushed != 1 {
+			t.Fatalf("second RunOnce() pushed = %d, want 1", pushed)
+		}
+		calls := sync.snapshot()
+		if len(calls) != 1 || sessionIDFromData(t, calls[0].Data) != "ses_2" {
+			t.Fatalf("ingest calls = %d, want only ses_2", len(calls))
+		}
+	})
+
+	t.Run("server state keeps max with newer local state", func(t *testing.T) {
+		oc := newFakeOpenCode(t, nil)
+		oc.addSession(t, "ses_1", 1000)
+		oc.addSession(t, "ses_2", 2000)
+		sync := newFakeSync(t)
+		sync.setServerState(map[string]int64{"ses_1": 500, "ses_2": 2500})
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		// Newer local state for ses_1 must win over older server state.
+		if err := os.MkdirAll(filepath.Dir(cfg.StateFile), 0o755); err != nil {
+			t.Fatalf("mkdir state dir: %v", err)
+		}
+		if err := os.WriteFile(cfg.StateFile, []byte(`{"ses_1":1500}`), 0o600); err != nil {
+			t.Fatalf("write local state: %v", err)
+		}
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		pushed, err := a.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		// ses_1 local 1500 > oc 1000 and server 500 -> no push; ses_2 server
+		// 2500 > oc 2000 -> no push.
+		if pushed != 0 {
+			t.Fatalf("RunOnce() pushed = %d, want 0", pushed)
+		}
+		state := readStateFile(t, cfg.StateFile)
+		if state["ses_1"] != 1500 || state["ses_2"] != 2500 {
+			t.Fatalf("merged state = %v, want ses_1=1500 ses_2=2500", state)
+		}
+	})
+
+	t.Run("server state failure falls back to local state", func(t *testing.T) {
+		oc := newFakeOpenCode(t, nil)
+		oc.addSession(t, "ses_fallback", 1000)
+		sync := newFakeSync(t)
+		sync.setStateStatus(http.StatusInternalServerError)
+		cfg := testConfig(t, oc.server.URL, sync.server.URL)
+		a, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		pushed, err := a.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("RunOnce() error = %v", err)
+		}
+		if pushed != 1 {
+			t.Fatalf("RunOnce() pushed = %d, want 1 despite state endpoint failure", pushed)
+		}
+	})
 }
 
 func TestPushFailureDoesNotAdvanceState(t *testing.T) {

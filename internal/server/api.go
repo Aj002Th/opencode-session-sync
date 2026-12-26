@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Aj002Th/opencode-session-sync/internal/archive"
 	"github.com/Aj002Th/opencode-session-sync/internal/index"
+	"github.com/Aj002Th/opencode-session-sync/internal/state"
 	"github.com/Aj002Th/opencode-session-sync/internal/transfer"
 )
 
@@ -48,6 +50,31 @@ func writeStateError(w http.ResponseWriter, err error) {
 		status = http.StatusConflict
 	}
 	writeError(w, status, msg)
+}
+
+func encodeCursor(offset int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(offset)))
+}
+
+func decodeCursor(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid cursor")
+	}
+	offset, err := strconv.Atoi(string(decoded))
+	if err != nil || offset < 0 {
+		return 0, fmt.Errorf("invalid cursor %q", raw)
+	}
+	return offset, nil
+}
+
+func machineMap(machines []state.Machine) map[string]state.Machine {
+	out := make(map[string]state.Machine, len(machines))
+	for _, m := range machines {
+		out[m.MachineID] = m
+	}
+	return out
 }
 
 func queryInt(r *http.Request, name string) (int, error) {
@@ -142,6 +169,10 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("record machine check for hash %s: %v", hash, err))
 		return
 	}
+	if err := s.st.RecordMachineSource(machineID, "push"); err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("record machine source for hash %s: %v", hash, err))
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"hash": hash, "duplicate": duplicate})
 }
 
@@ -154,6 +185,57 @@ func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": machines})
 }
 
+type renameMachineRequest struct {
+	DisplayName string `json:"display_name"`
+}
+
+func (s *Server) handleRenameMachine(w http.ResponseWriter, r *http.Request) {
+	ref := strings.TrimSpace(r.PathValue("ref"))
+	if ref == "" {
+		writeError(w, http.StatusBadRequest, "machine reference is required")
+		return
+	}
+	var req renameMachineRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		writeError(w, http.StatusBadRequest, "display_name is required")
+		return
+	}
+	m, err := s.st.ResolveMachine(ref)
+	if err != nil {
+		writeStateError(w, err)
+		return
+	}
+	if err := s.st.RenameMachine(m.MachineID, req.DisplayName); err != nil {
+		writeStateError(w, err)
+		return
+	}
+	updated, err := s.st.GetMachine(m.MachineID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
+}
+
+func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
+	machineID, _ := r.Context().Value(machineIDKey).(string)
+	if machineID == "" {
+		writeError(w, http.StatusUnauthorized, "missing agent identity")
+		return
+	}
+	updates, err := s.idx.SessionUpdates(machineID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": updates})
+}
+
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	filter := index.SessionFilter{}
 	if ref := strings.TrimSpace(r.URL.Query().Get("machine")); ref != "" {
@@ -164,9 +246,15 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.MachineID = m.MachineID
 	}
+	filter.ProjectID = strings.TrimSpace(r.URL.Query().Get("project_id"))
+	filter.Query = strings.TrimSpace(r.URL.Query().Get("q"))
 	limit, err := queryInt(r, "limit")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if limit < 0 {
+		writeError(w, http.StatusBadRequest, "limit must not be negative")
 		return
 	}
 	offset, err := queryInt(r, "offset")
@@ -174,15 +262,63 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	filter.Limit = limit
+	if offset < 0 {
+		writeError(w, http.StatusBadRequest, "offset must not be negative")
+		return
+	}
+	from, err := queryInt64(r, "from")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if from < 0 {
+		writeError(w, http.StatusBadRequest, "from must not be negative")
+		return
+	}
+	to, err := queryInt64(r, "to")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if to < 0 {
+		writeError(w, http.StatusBadRequest, "to must not be negative")
+		return
+	}
+	if cursor := strings.TrimSpace(r.URL.Query().Get("cursor")); cursor != "" {
+		decoded, err := decodeCursor(cursor)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		offset = decoded
+	}
+	filter.From = from
+	filter.To = to
 	filter.Offset = offset
 
+	effectiveLimit := limit
+	if effectiveLimit == 0 {
+		effectiveLimit = 100
+	}
+	filter.Limit = effectiveLimit + 1
 	sessions, err := s.idx.ListSessions(filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": sessions})
+	nextCursor := ""
+	if len(sessions) > effectiveLimit {
+		sessions = sessions[:effectiveLimit]
+		nextCursor = encodeCursor(offset + effectiveLimit)
+	}
+	if sessions == nil {
+		sessions = []index.SessionSummary{}
+	}
+	resp := map[string]any{"data": sessions}
+	if nextCursor != "" {
+		resp["next_cursor"] = nextCursor
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) resolveSession(w http.ResponseWriter, r *http.Request) (index.SessionSummary, bool) {
@@ -260,7 +396,7 @@ func (s *Server) handleSessionRaw(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		writeError(w, http.StatusBadRequest, "q is required")
 		return
@@ -274,12 +410,47 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.MachineID = m.MachineID
 	}
+	filter.ProjectID = strings.TrimSpace(r.URL.Query().Get("project_id"))
 	limit, err := queryInt(r, "limit")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if limit < 0 {
+		writeError(w, http.StatusBadRequest, "limit must not be negative")
+		return
+	}
+	from, err := queryInt64(r, "from")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if from < 0 {
+		writeError(w, http.StatusBadRequest, "from must not be negative")
+		return
+	}
+	to, err := queryInt64(r, "to")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if to < 0 {
+		writeError(w, http.StatusBadRequest, "to must not be negative")
+		return
+	}
+	offset, err := queryInt(r, "offset")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if offset < 0 {
+		writeError(w, http.StatusBadRequest, "offset must not be negative")
+		return
+	}
 	filter.Limit = limit
+	filter.Offset = offset
+	filter.From = from
+	filter.To = to
 
 	hits, err := s.idx.SearchMessages(q, filter)
 	if err != nil {
@@ -295,9 +466,17 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if from < 0 {
+		writeError(w, http.StatusBadRequest, "from must not be negative")
+		return
+	}
 	to, err := queryInt64(r, "to")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if to < 0 {
+		writeError(w, http.StatusBadRequest, "to must not be negative")
 		return
 	}
 	groupBy := strings.TrimSpace(r.URL.Query().Get("group_by"))

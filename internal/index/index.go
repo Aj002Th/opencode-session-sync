@@ -306,6 +306,37 @@ func (ix *Index) Latest(machineID, sessionID string) (sessionUpdated int64, hash
 	return updated.Int64, hash, true, nil
 }
 
+// SessionUpdate is the latest indexed update timestamp for one session.
+type SessionUpdate struct {
+	SessionID      string `json:"session_id"`
+	SessionUpdated int64  `json:"session_updated"`
+}
+
+// SessionUpdates returns the latest time_updated for every session of a
+// machine. Agents use it to reconcile local push state after restart.
+func (ix *Index) SessionUpdates(machineID string) ([]SessionUpdate, error) {
+	rows, err := ix.db.Query(
+		`SELECT session_id, COALESCE(time_updated, 0) FROM sessions WHERE machine_id = ? ORDER BY session_id`,
+		machineID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query session updates: %w", err)
+	}
+	defer rows.Close()
+	updates := []SessionUpdate{}
+	for rows.Next() {
+		var u SessionUpdate
+		if err := rows.Scan(&u.SessionID, &u.SessionUpdated); err != nil {
+			return nil, fmt.Errorf("scan session update: %w", err)
+		}
+		updates = append(updates, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session updates: %w", err)
+	}
+	return updates, nil
+}
+
 // SessionRawMeta returns the latest_hash for raw fetch.
 func (ix *Index) SessionRawMeta(machineID, sessionID string) (hash string, ok bool, err error) {
 	err = ix.db.QueryRow(
@@ -335,28 +366,30 @@ type SessionFilter struct {
 
 // SessionSummary is one session row with snake_case JSON tags for API/MCP use.
 type SessionSummary struct {
-	MachineID        string  `json:"machine_id"`
-	SessionID        string  `json:"session_id"`
-	ProjectID        string  `json:"project_id"`
-	Directory        string  `json:"directory"`
-	Subpath          string  `json:"subpath"`
-	Title            string  `json:"title"`
-	ParentID         string  `json:"parent_id"`
-	Agent            string  `json:"agent"`
-	ModelID          string  `json:"model_id"`
-	ModelProvider    string  `json:"model_provider"`
-	Outcome          string  `json:"outcome"`
-	LatestHash       string  `json:"latest_hash"`
-	Cost             float64 `json:"cost"`
-	TokensInput      int64   `json:"tokens_input"`
-	TokensOutput     int64   `json:"tokens_output"`
-	TokensReasoning  int64   `json:"tokens_reasoning"`
-	TokensCacheRead  int64   `json:"tokens_cache_read"`
-	TokensCacheWrite int64   `json:"tokens_cache_write"`
-	TimeCreated      int64   `json:"time_created"`
-	TimeUpdated      int64   `json:"time_updated"`
-	MessageCount     int     `json:"message_count"`
-	PartCount        int     `json:"part_count"`
+	MachineID          string  `json:"machine_id"`
+	MachineDisplayName string  `json:"machine_display_name,omitempty"`
+	MachineHostname    string  `json:"machine_hostname,omitempty"`
+	SessionID          string  `json:"session_id"`
+	ProjectID          string  `json:"project_id"`
+	Directory          string  `json:"directory"`
+	Subpath            string  `json:"subpath"`
+	Title              string  `json:"title"`
+	ParentID           string  `json:"parent_id"`
+	Agent              string  `json:"agent"`
+	ModelID            string  `json:"model_id"`
+	ModelProvider      string  `json:"model_provider"`
+	Outcome            string  `json:"outcome"`
+	LatestHash         string  `json:"latest_hash"`
+	Cost               float64 `json:"cost"`
+	TokensInput        int64   `json:"tokens_input"`
+	TokensOutput       int64   `json:"tokens_output"`
+	TokensReasoning    int64   `json:"tokens_reasoning"`
+	TokensCacheRead    int64   `json:"tokens_cache_read"`
+	TokensCacheWrite   int64   `json:"tokens_cache_write"`
+	TimeCreated        int64   `json:"time_created"`
+	TimeUpdated        int64   `json:"time_updated"`
+	MessageCount       int     `json:"message_count"`
+	PartCount          int     `json:"part_count"`
 }
 
 // ListSessions returns sessions with the newest time_updated first.
@@ -380,9 +413,9 @@ func (ix *Index) ListSessions(f SessionFilter) ([]SessionSummary, error) {
 		where = append(where, "project_id = ?")
 		args = append(args, f.ProjectID)
 	}
-	if f.Query != "" {
-		where = append(where, "COALESCE(title, '') LIKE '%' || ? || '%'")
-		args = append(args, f.Query)
+	if query := strings.TrimSpace(f.Query); query != "" {
+		where = append(where, `COALESCE(title, '') LIKE ? ESCAPE '\'`)
+		args = append(args, likePattern(query))
 	}
 	if f.From > 0 {
 		where = append(where, "time_updated >= ?")
@@ -456,21 +489,90 @@ func (ix *Index) querySessions(query string, args ...any) ([]SessionSummary, err
 	return sessions, nil
 }
 
-// MessageHit is one flattened message search result.
+// MessageHit is one flattened message search result. On search paths Text is
+// a bounded snippet around the first query match; get_session remains the full
+// text path.
 type MessageHit struct {
-	MachineID    string `json:"machine_id"`
-	SessionID    string `json:"session_id"`
-	SessionTitle string `json:"session_title"`
-	MessageID    string `json:"message_id"`
-	Type         string `json:"type"`
-	Text         string `json:"text"`
-	TimeCreated  int64  `json:"time_created"`
+	MachineID          string `json:"machine_id"`
+	MachineDisplayName string `json:"machine_display_name,omitempty"`
+	MachineHostname    string `json:"machine_hostname,omitempty"`
+	SessionID          string `json:"session_id"`
+	SessionTitle       string `json:"session_title"`
+	MessageID          string `json:"message_id"`
+	Type               string `json:"type"`
+	Text               string `json:"text"`
+	TimeCreated        int64  `json:"time_created"`
+}
+
+const snippetRunes = 240
+
+func escapeLike(s string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + replacer.Replace(s) + "%"
+}
+
+func likePattern(s string) string {
+	return escapeLike(s)
+}
+
+// makeSnippet bounds long message text to a window around the first match.
+func makeSnippet(text, query string) string {
+	runes := []rune(text)
+	if len(runes) <= snippetRunes {
+		return text
+	}
+	matchIdx := -1
+	qRunes := []rune(strings.ToLower(query))
+	if len(qRunes) > 0 {
+		lower := []rune(strings.ToLower(text))
+		for i := 0; i+len(qRunes) <= len(lower); i++ {
+			ok := true
+			for j := range qRunes {
+				if lower[i+j] != qRunes[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				matchIdx = i
+				break
+			}
+		}
+	}
+	if matchIdx < 0 {
+		matchIdx = 0
+	}
+	start := matchIdx - snippetRunes/3
+	if start < 0 {
+		start = 0
+	}
+	end := start + snippetRunes
+	if end > len(runes) {
+		end = len(runes)
+		start = end - snippetRunes
+		if start < 0 {
+			start = 0
+		}
+	}
+	prefix, suffix := "", ""
+	if start > 0 {
+		prefix = "..."
+	}
+	if end < len(runes) {
+		suffix = "..."
+	}
+	return prefix + string(runes[start:end]) + suffix
 }
 
 // SearchMessages searches flattened message text. Queries shorter than 3 runes
 // use LIKE (FTS5 trigram cannot match them); longer queries use FTS5 MATCH with
-// the query quoted as a phrase.
+// the query quoted as a phrase. Queries are trimmed and LIKE wildcards are
+// escaped; returned Text is a bounded snippet around the first match.
 func (ix *Index) SearchMessages(q string, f SessionFilter) ([]MessageHit, error) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return []MessageHit{}, nil
+	}
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
@@ -483,8 +585,8 @@ func (ix *Index) SearchMessages(q string, f SessionFilter) ([]MessageHit, error)
 	var join, match string
 	var args []any
 	if len([]rune(q)) < 3 {
-		match = `m.text LIKE '%' || ? || '%'`
-		args = append(args, q)
+		match = `m.text LIKE ? ESCAPE '\'`
+		args = append(args, likePattern(q))
 	} else {
 		join = `JOIN messages_fts ON messages_fts.rowid = m.rowid`
 		match = `messages_fts MATCH ?`
@@ -536,6 +638,7 @@ func (ix *Index) SearchMessages(q string, f SessionFilter) ([]MessageHit, error)
 		); err != nil {
 			return nil, fmt.Errorf("scan message hit: %w", err)
 		}
+		h.Text = makeSnippet(h.Text, q)
 		hits = append(hits, h)
 	}
 	if err := rows.Err(); err != nil {
@@ -544,17 +647,21 @@ func (ix *Index) SearchMessages(q string, f SessionFilter) ([]MessageHit, error)
 	return hits, nil
 }
 
-// StatRow is one grouped statistics row.
+// StatRow is one grouped statistics row. MCP machine grouping populates
+// MachineID/MachineDisplayName and uses the display name in Key; other paths
+// leave those fields empty.
 type StatRow struct {
-	Key              string  `json:"key"`
-	Sessions         int64   `json:"sessions"`
-	Messages         int64   `json:"messages"`
-	Cost             float64 `json:"cost"`
-	TokensInput      int64   `json:"tokens_input"`
-	TokensOutput     int64   `json:"tokens_output"`
-	TokensReasoning  int64   `json:"tokens_reasoning"`
-	TokensCacheRead  int64   `json:"tokens_cache_read"`
-	TokensCacheWrite int64   `json:"tokens_cache_write"`
+	Key                string  `json:"key"`
+	MachineID          string  `json:"machine_id,omitempty"`
+	MachineDisplayName string  `json:"machine_display_name,omitempty"`
+	Sessions           int64   `json:"sessions"`
+	Messages           int64   `json:"messages"`
+	Cost               float64 `json:"cost"`
+	TokensInput        int64   `json:"tokens_input"`
+	TokensOutput       int64   `json:"tokens_output"`
+	TokensReasoning    int64   `json:"tokens_reasoning"`
+	TokensCacheRead    int64   `json:"tokens_cache_read"`
+	TokensCacheWrite   int64   `json:"tokens_cache_write"`
 }
 
 // Stats aggregates sessions grouped by machine, project, or model, optionally

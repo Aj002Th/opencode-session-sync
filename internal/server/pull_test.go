@@ -7,11 +7,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Aj002Th/opencode-session-sync/internal/state"
 )
 
 type fakeOpenCodeSession struct {
@@ -277,6 +280,9 @@ func TestPullOnceIngestsThenSkipsUnchanged(t *testing.T) {
 	if machine.ConsecutiveFailures != 0 || machine.LastError != "" || machine.LastSeenAt == nil {
 		t.Errorf("machine health = %+v, want clean reachable state", machine)
 	}
+	if machine.Mode != "pull" {
+		t.Errorf("machine mode = %q, want pull after pull-only ingest", machine.Mode)
+	}
 }
 
 func TestPullFailureRecordsMachineState(t *testing.T) {
@@ -401,6 +407,223 @@ func TestPullUsesConfiguredNameForMachine(t *testing.T) {
 	}
 	if _, _, ok, err := s.idx.Latest(machine.MachineID, "ses_cn"); err != nil || !ok {
 		t.Errorf("index Latest(machine, ses_cn) ok=%v err=%v, want present", ok, err)
+	}
+}
+
+func TestPullTargetStableAcrossRenameAndRestart(t *testing.T) {
+	fake := newFakeOpenCodeServer(t, "stable-host", "2.6.7")
+	fake.addSession(newFakeOpenCodeSession(t, "ses_first", 2000, "p1", "first"))
+	upstream := newFakePullServer(t, fake)
+	root := t.TempDir()
+	cfg := Config{
+		DataDir:  root,
+		APIToken: testOpsToken,
+		PullTargets: []PullTarget{{
+			Name:             "Web 服务器",
+			URL:              upstream.URL,
+			OpencodePassword: "pw",
+		}},
+	}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	machines, err := s.st.ListMachines(false)
+	if err != nil {
+		s.Close()
+		t.Fatalf("ListMachines() error = %v", err)
+	}
+	if len(machines) != 1 || machines[0].DisplayName != "Web 服务器" {
+		s.Close()
+		t.Fatalf("machines after New = %+v", machines)
+	}
+	machineID := machines[0].MachineID
+	if err := s.st.RenameMachine(machineID, "Renamed Web"); err != nil {
+		s.Close()
+		t.Fatalf("RenameMachine() error = %v", err)
+	}
+
+	ingested, err := s.PullOnce(context.Background(), s.cfg.PullTargets[0])
+	if err != nil {
+		s.Close()
+		t.Fatalf("PullOnce() after rename error = %v", err)
+	}
+	if ingested != 1 {
+		t.Errorf("PullOnce() after rename ingested = %d, want 1", ingested)
+	}
+	records, err := s.repo.Records()
+	if err != nil || len(records) != 1 || records[0].MachineID != machineID {
+		t.Errorf("records after rename pull = %+v, %v; want machine %s", records, err, machineID)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// Restart with the original YAML target name must keep the same binding.
+	s2, err := New(cfg)
+	if err != nil {
+		t.Fatalf("second New() error = %v", err)
+	}
+	defer s2.Close()
+	machines, err = s2.st.ListMachines(false)
+	if err != nil {
+		t.Fatalf("ListMachines() after restart error = %v", err)
+	}
+	if len(machines) != 1 || machines[0].MachineID != machineID || machines[0].DisplayName != "Renamed Web" {
+		t.Fatalf("machines after restart = %+v, want id %s named Renamed Web", machines, machineID)
+	}
+	fake.addSession(newFakeOpenCodeSession(t, "ses_second", 3000, "p1", "second"))
+	ingested, err = s2.PullOnce(context.Background(), s2.cfg.PullTargets[0])
+	if err != nil {
+		t.Fatalf("PullOnce() after restart error = %v", err)
+	}
+	if ingested != 1 {
+		t.Errorf("PullOnce() after restart ingested = %d, want 1", ingested)
+	}
+	records, err = s2.repo.Records()
+	if err != nil || len(records) != 2 {
+		t.Fatalf("records after restart pull = %+v, %v; want 2", records, err)
+	}
+	for _, rec := range records {
+		if rec.MachineID != machineID {
+			t.Errorf("record machine_id = %q, want %q", rec.MachineID, machineID)
+		}
+	}
+}
+
+func TestPullArchivedTargetFailsClearly(t *testing.T) {
+	fake := newFakeOpenCodeServer(t, "archive-host", "2.6.7")
+	fake.addSession(newFakeOpenCodeSession(t, "ses_archived", 2000, "p1", "archived target"))
+	upstream := newFakePullServer(t, fake)
+	s := openTestServer(t, Config{
+		DataDir:  t.TempDir(),
+		APIToken: testOpsToken,
+		PullTargets: []PullTarget{{
+			Name:             "archive-box",
+			URL:              upstream.URL,
+			OpencodePassword: "pw",
+		}},
+	})
+	machine, err := s.st.ResolveMachine("archive-box")
+	if err != nil {
+		t.Fatalf("ResolveMachine() error = %v", err)
+	}
+	if err := s.st.ArchiveMachine(machine.MachineID); err != nil {
+		t.Fatalf("ArchiveMachine() error = %v", err)
+	}
+	ingested, err := s.PullOnce(context.Background(), s.cfg.PullTargets[0])
+	if err == nil {
+		t.Fatal("PullOnce() for archived machine succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "archived") {
+		t.Errorf("PullOnce() error = %q, want mention archived", err.Error())
+	}
+	if ingested != 0 {
+		t.Errorf("PullOnce() ingested = %d, want 0", ingested)
+	}
+	if got := fake.exportCallCount(); got != 0 {
+		t.Errorf("export calls = %d, want 0", got)
+	}
+	records, err := s.repo.Records()
+	if err != nil || len(records) != 0 {
+		t.Errorf("records = %+v, %v; want none", records, err)
+	}
+}
+
+func TestPullTargetConfigMachineID(t *testing.T) {
+	fake := newFakeOpenCodeServer(t, "prebound-host", "2.6.7")
+	fake.addSession(newFakeOpenCodeSession(t, "ses_prebound", 2000, "p1", "prebound"))
+	upstream := newFakePullServer(t, fake)
+
+	root := t.TempDir()
+	st, err := state.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatalf("state.Open() error = %v", err)
+	}
+	pre, err := st.AddMachine("Registered Pull Box", "pull")
+	if err != nil {
+		st.Close()
+		t.Fatalf("AddMachine() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("state.Close() error = %v", err)
+	}
+
+	s := openTestServer(t, Config{
+		DataDir:  root,
+		APIToken: testOpsToken,
+		PullTargets: []PullTarget{{
+			Name:             "yaml-target-name",
+			MachineID:        pre.MachineID,
+			URL:              upstream.URL,
+			OpencodePassword: "pw",
+		}},
+	})
+	ingested, err := s.PullOnce(context.Background(), s.cfg.PullTargets[0])
+	if err != nil {
+		t.Fatalf("PullOnce() error = %v", err)
+	}
+	if ingested != 1 {
+		t.Errorf("PullOnce() ingested = %d, want 1", ingested)
+	}
+	records, err := s.repo.Records()
+	if err != nil || len(records) != 1 || records[0].MachineID != pre.MachineID {
+		t.Errorf("records = %+v, %v; want machine %s", records, err, pre.MachineID)
+	}
+	got, err := s.st.GetMachine(pre.MachineID)
+	if err != nil || got.DisplayName != "Registered Pull Box" {
+		t.Errorf("machine = %+v, %v; want display Registered Pull Box", got, err)
+	}
+}
+
+func TestMachineModeInferenceBothSources(t *testing.T) {
+	fake := newFakeOpenCodeServer(t, "dual-host", "2.6.7")
+	fake.addSession(newFakeOpenCodeSession(t, "ses_pull_side", 2000, "p1", "pull side"))
+	upstream := newFakePullServer(t, fake)
+	s := openTestServer(t, Config{
+		DataDir:  t.TempDir(),
+		APIToken: testOpsToken,
+		PullTargets: []PullTarget{{
+			Name:             "dual-box",
+			URL:              upstream.URL,
+			OpencodePassword: "pw",
+		}},
+	})
+	if _, err := s.PullOnce(context.Background(), s.cfg.PullTargets[0]); err != nil {
+		t.Fatalf("PullOnce() error = %v", err)
+	}
+	machine, err := s.st.ResolveMachine("dual-box")
+	if err != nil || machine.Mode != "pull" {
+		t.Fatalf("machine after pull = %+v, %v; want mode pull", machine, err)
+	}
+	token, _, err := s.st.CreateToken(machine.MachineID)
+	if err != nil {
+		t.Fatalf("CreateToken() error = %v", err)
+	}
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	raw := makeRawDoc(t, testDoc{
+		SessionID: "ses_push_side", ProjectID: "p1", Title: "push side", Updated: 3000,
+		Messages: []map[string]any{userMessage("m1", "hello", 2900)},
+	})
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest", strings.NewReader(string(ingestBody("dual-host", "v0.0.1", raw))))
+	if err != nil {
+		t.Fatalf("NewRequest() error = %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/v1/ingest: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push ingest status = %d, body = %s", resp.StatusCode, body)
+	}
+	machine, err = s.st.GetMachine(machine.MachineID)
+	if err != nil || machine.Mode != "both" {
+		t.Errorf("machine after pull+push = %+v, %v; want mode both", machine, err)
 	}
 }
 
