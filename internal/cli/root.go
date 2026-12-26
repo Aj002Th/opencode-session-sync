@@ -73,6 +73,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 		newTokensCmd(opts, stdout),
 		newRepoCmd(opts, stdout),
 		newSessionsCmd(opts, stdout),
+		newRestoreCmd(opts, stdout, stderr),
 	)
 	return root
 }
