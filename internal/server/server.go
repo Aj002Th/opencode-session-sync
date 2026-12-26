@@ -102,6 +102,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/search", s.requireOps(s.handleSearch))
 	s.mux.HandleFunc("GET /api/v1/stats", s.requireOps(s.handleStats))
 	s.mux.HandleFunc("POST /api/v1/restores", s.requireOps(s.handleRestores))
+	s.mux.HandleFunc("/mcp", s.requireOps(s.mcpHandler().ServeHTTP))
 }
 
 // Run listens on cfg.Addr, starts the pull schedulers, and serves until ctx
