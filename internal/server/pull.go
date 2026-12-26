@@ -1,0 +1,140 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/Aj002Th/opencode-session-sync/internal/archive"
+	"github.com/Aj002Th/opencode-session-sync/internal/opencode"
+	"github.com/Aj002Th/opencode-session-sync/internal/transfer"
+)
+
+// PullOnce pulls changed sessions from one configured target, using a client
+// built from the target's URL and password.
+func (s *Server) PullOnce(ctx context.Context, target PullTarget) (ingested int, err error) {
+	cl := opencode.New(target.URL, target.OpencodePassword)
+	return s.pullWithClient(ctx, target, cl)
+}
+
+// pullWithClient performs one pull pass against cl. It records reachability on
+// the target's machine and stops at the first error, returning any sessions
+// already ingested during this pass.
+func (s *Server) pullWithClient(ctx context.Context, target PullTarget, cl *opencode.Client) (int, error) {
+	machine, err := s.st.ResolveMachine(target.Name)
+	if err != nil {
+		return 0, fmt.Errorf("pull %s: resolve machine: %w", target.Name, err)
+	}
+
+	info, err := cl.Info(ctx)
+	now := time.Now().UnixMilli()
+	if err != nil {
+		if recErr := s.st.RecordMachineCheck(machine.MachineID, "", "", false, err.Error(), now); recErr != nil {
+			return 0, fmt.Errorf("pull %s: info: %v; record failure: %w", target.Name, err, recErr)
+		}
+		return 0, fmt.Errorf("pull %s: info: %w", target.Name, err)
+	}
+	hostname := ""
+	if info.Hostname != nil {
+		hostname = *info.Hostname
+	}
+	if err := s.st.RecordMachineCheck(machine.MachineID, hostname, info.Version, true, "", now); err != nil {
+		return 0, fmt.Errorf("pull %s: record machine check: %w", target.Name, err)
+	}
+
+	fail := func(ingested int, cause error) (int, error) {
+		now := time.Now().UnixMilli()
+		if recErr := s.st.RecordMachineCheck(machine.MachineID, hostname, info.Version, false, cause.Error(), now); recErr != nil {
+			return ingested, fmt.Errorf("pull %s: %v; record failure: %w", target.Name, cause, recErr)
+		}
+		return ingested, fmt.Errorf("pull %s: %w", target.Name, cause)
+	}
+
+	sessions, err := cl.ListSessions(ctx)
+	if err != nil {
+		return fail(0, err)
+	}
+
+	ingested := 0
+	for _, sess := range sessions {
+		latestUpdated, _, ok, err := s.idx.Latest(machine.MachineID, sess.ID)
+		if err != nil {
+			return fail(ingested, err)
+		}
+		if ok && sess.Time.Updated <= latestUpdated {
+			continue
+		}
+
+		raw, err := cl.Export(ctx, sess.ID)
+		if err != nil {
+			return fail(ingested, err)
+		}
+		doc, err := transfer.Parse(raw)
+		if err != nil {
+			return fail(ingested, err)
+		}
+
+		rec := archive.Record{
+			SessionID:      sess.ID,
+			MachineID:      machine.MachineID,
+			Hostname:       hostname,
+			ProjectID:      doc.Info.ProjectID,
+			Directory:      doc.Info.Location.Directory,
+			SessionUpdated: doc.Info.Time.Updated,
+			ExportedAt:     time.Now().UnixMilli(),
+			Source:         "pull",
+		}
+		hash, _, err := s.repo.Ingest(rec, raw)
+		if err != nil {
+			return fail(ingested, err)
+		}
+		rec.Hash = hash
+		if err := s.idx.Apply(rec, raw); err != nil {
+			return fail(ingested, err)
+		}
+		ingested++
+	}
+	return ingested, nil
+}
+
+// startPullers launches one goroutine per configured pull target. The returned
+// wait function blocks until all pull goroutines have stopped.
+func (s *Server) startPullers(ctx context.Context) (wait func()) {
+	var wg sync.WaitGroup
+	for _, target := range s.cfg.PullTargets {
+		target := target
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.runPuller(ctx, target)
+		}()
+	}
+	return wg.Wait
+}
+
+// runPuller calls PullOnce immediately and then on each interval tick until
+// ctx is done.
+func (s *Server) runPuller(ctx context.Context, target PullTarget) {
+	interval := target.Interval
+	if interval <= 0 {
+		interval = defaultPullInterval
+	}
+	pull := func() {
+		if _, err := s.PullOnce(ctx, target); err != nil {
+			log.Printf("pull target %q: %v", target.Name, err)
+		}
+	}
+	pull()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pull()
+		}
+	}
+}

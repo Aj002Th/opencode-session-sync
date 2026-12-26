@@ -104,13 +104,19 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/restores", s.requireOps(s.handleRestores))
 }
 
-// Run listens on cfg.Addr and serves until ctx is canceled.
+// Run listens on cfg.Addr, starts the pull schedulers, and serves until ctx
+// is canceled.
 func (s *Server) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.cfg.Addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", s.cfg.Addr, err)
 	}
-	return s.Serve(ctx, ln)
+	pullCtx, cancelPulls := context.WithCancel(ctx)
+	waitPulls := s.startPullers(pullCtx)
+	err = s.Serve(ctx, ln)
+	cancelPulls()
+	waitPulls()
+	return err
 }
 
 // Serve serves the handler on ln until ctx is canceled, then gracefully shuts
